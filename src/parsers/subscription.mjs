@@ -98,6 +98,24 @@ export function parseUriList(text) {
   return parsePlainLinks(input)
 }
 
+export function parseSubscriptionUserinfo(headerValue) {
+  if (typeof headerValue !== 'string' || headerValue.length > 1024) return null
+  const info = {}
+  const keys = ['upload', 'download', 'total', 'expire']
+  for (const field of headerValue.split(';')) {
+    if (!field.trim()) continue
+    const match = /^([a-z][a-z0-9_-]*)\s*=\s*(\S+)$/i.exec(field.trim())
+    if (!match) return null
+    const key = match[1].toLowerCase()
+    if (!keys.includes(key)) continue
+    const value = match[2]
+    if (Object.hasOwn(info, key) || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) return null
+    info[key] = Number(value)
+  }
+  if (keys.some(key => !Object.hasOwn(info, key))) return null
+  return { ...info, expire: info.expire || null }
+}
+
 async function resolveAddress(hostname, resolve, signal) {
   const family = isIP(hostname)
   if (family) return { address: hostname, family }
@@ -165,7 +183,9 @@ function requestPage(url, address, signal, request, agent) {
         if (size > MAX_IMPORT_BYTES) tooLarge()
         else chunks.push(chunk)
       })
-      res.on('end', () => resolve({ text: Buffer.concat(chunks).toString('utf8') }))
+      const userinfo = parseSubscriptionUserinfo(Object.entries(res.headers)
+        .find(([name]) => name.toLowerCase() === 'subscription-userinfo')?.[1])
+      res.on('end', () => resolve({ text: Buffer.concat(chunks).toString('utf8'), userinfo }))
     })
     req.on('error', reject)
     req.end()
@@ -184,7 +204,7 @@ export async function fetchSubscription(input, { resolve = dns.lookup, request =
       const address = await resolveAddress(hostname, resolve, signal)
       signal.throwIfAborted()
       const result = await requestPage(url, address, signal, request, agent)
-      if (result.text !== undefined) return parseUriList(result.text)
+      if (result.text !== undefined) return { ...parseUriList(result.text), userinfo: result.userinfo }
       let next
       try {
         next = new URL(result.location, url)

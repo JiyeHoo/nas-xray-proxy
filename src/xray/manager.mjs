@@ -7,7 +7,9 @@ import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { assertProxyPorts, compileXray, loopback } from './compiler.mjs'
+import { assertProxyPorts, availableInternalPort, compileXray, evaluateDomainRule, loopback } from './compiler.mjs'
+import { loadGeoMatcher } from './geo.mjs'
+import { createTrafficSampler, trafficSnapshot } from './stats.mjs'
 
 const runFile = promisify(execFile)
 const worker = fileURLToPath(new URL('./worker.mjs', import.meta.url))
@@ -88,6 +90,7 @@ export function createXrayManager({ binary, home, managementPort }) {
   const log = []
   let record = null
   let version = null
+  let geoMatcher
   let tail = Promise.resolve()
 
   function addLog(message) {
@@ -103,6 +106,29 @@ export function createXrayManager({ binary, home, managementPort }) {
 
   function status() {
     return { running: Boolean(record?.ready && running(record)), version }
+  }
+
+  function uptime(current) {
+    return current?.startedAt === undefined ? 0 : Math.max(0, Math.floor((Date.now() - current.startedAt) / 1000))
+  }
+
+  function trafficStatus() {
+    return status().running ? { uptimeSec: uptime(record), statsSupported: record.traffic.supported() }
+      : { uptimeSec: 0, statsSupported: false }
+  }
+
+  async function traffic() {
+    const current = record
+    if (!status().running) return trafficSnapshot()
+    const snapshot = await current.traffic.sample()
+    return record === current && status().running ? { ...snapshot, running: true, uptimeSec: uptime(current) }
+      : trafficSnapshot({ isRunning: status().running, uptimeSec: uptime(record) })
+  }
+
+  async function testRouting(state, input) {
+    if (state.routing.mode !== 'bypass-cn') return evaluateDomainRule(state, input)
+    geoMatcher ??= loadGeoMatcher(env.XRAY_LOCATION_ASSET).catch(() => undefined)
+    return evaluateDomainRule(state, input, { geo: await geoMatcher })
   }
 
   function signal(child, name) {
@@ -151,20 +177,23 @@ export function createXrayManager({ binary, home, managementPort }) {
 
   async function prepare(state) {
     const ports = await checkPorts(state)
-    const excluded = new Set([state.routing.proxyPort, state.routing.socksPort, managementPort, 10808, 10819, 3099])
+    const excluded = [state.routing.proxyPort, state.routing.socksPort, managementPort]
+    async function internalPort() {
+      let port
+      do { port = await availablePort(0) } while (!availableInternalPort(port, excluded))
+      excluded.push(port)
+      ports.push(port)
+      return port
+    }
     let endpoint = null
     if (state.nodes.length) {
-      let port
-      do {
-        port = await availablePort(0)
-      } while (excluded.has(port))
-      endpoint = { host: loopback, port, secret: randomBytes(32).toString('base64url') }
-      ports.push(port)
+      endpoint = { host: loopback, port: await internalPort(), secret: randomBytes(32).toString('base64url') }
     }
+    const statsPort = await internalPort()
 
     let config
     try {
-      config = compileXray(state, { probePort: endpoint?.port, probeSecret: endpoint?.secret, managementPort })
+      config = compileXray(state, { probePort: endpoint?.port, probeSecret: endpoint?.secret, statsPort, managementPort })
     } catch (error) {
       throw problem(422, 'XRAY_INVALID_CONFIG', error.message)
     }
@@ -190,7 +219,7 @@ export function createXrayManager({ binary, home, managementPort }) {
         version = /^Xray (\d+\.\d+\.\d+[a-z\d.-]*)/mi.exec(stdout)?.[1] ?? null
       } catch { /* The version is ancillary to starting the validated process. */ }
     }
-    return { path, ports, endpoint }
+    return { path, ports, endpoint, statsPort }
   }
 
   async function activate(prepared) {
@@ -201,7 +230,8 @@ export function createXrayManager({ binary, home, managementPort }) {
       detached: true, cwd: directory, env, execArgv: [],
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     })
-    const current = { child, ports: prepared.ports, endpoint: prepared.endpoint }
+    const current = { child, ports: prepared.ports, endpoint: prepared.endpoint,
+      traffic: createTrafficSampler({ command, port: prepared.statsPort, env, cwd: directory }) }
     record = current
     current.closed = new Promise(resolve => child.once('close', resolve))
     child.on('message', event => {
@@ -231,6 +261,7 @@ export function createXrayManager({ binary, home, managementPort }) {
         await delay(80)
         if (running(current)) {
           current.ready = true
+          current.startedAt = Date.now()
           addLog('独立 Xray 已启动，HTTP 端口 ' + current.ports[0])
           return
         }
@@ -300,5 +331,5 @@ export function createXrayManager({ binary, home, managementPort }) {
     return status().running && record.endpoint ? { ...record.endpoint } : null
   }
 
-  return { start, apply, restart, stop, status, probeEndpoint, logs: () => [...log] }
+  return { start, apply, restart, stop, status, probeEndpoint, traffic, trafficStatus, evaluateDomainRule: testRouting, logs: () => [...log] }
 }

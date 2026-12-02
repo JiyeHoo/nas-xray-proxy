@@ -1,212 +1,239 @@
 import {request, nodePath, subPath} from './api.js'
 import {
-  button, describeProbe, describeProbeRoute, dialogView, empty, escape, importView,
-  manualView, nodeFields, nodesView, routingDescription, routingView, sourceView, subForm,
+  brandView, button, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
+  empty, escape, filteredLogs, guardSummary, guardView, importView, manualView, modeView, navView,
+  nodeFields, nodesView, overviewTraffic, overviewView, routingModes, routingView, sidebarTraffic,
+  subForm, subscriptionsView, supportsAi, topTools, views,
 } from './views.js'
 
 const byId = id => document.getElementById(id)
-const tabs = [...byId('tabs').querySelectorAll('[role="tab"]')]
-const panels = Object.fromEntries(tabs.map(tab => [tab.dataset.tab, byId(tab.getAttribute('aria-controls'))]))
 const dialog = byId('dialog')
-const themeSelect = byId('theme')
-const darkMode = window.matchMedia('(prefers-color-scheme: dark)')
+const view = byId('view')
+const main = byId('content')
 const writeOnly = new Set(['address', 'password', 'uuid', 'publicKey', 'shortId'])
-const protocolName = protocol => protocol === 'shadowsocks' ? 'ss' : protocol
-const initialMessage = '正在读取代理状态…'
+const themePreference = 'nas-xray-proxy-theme'
 const probePreference = 'nas-xray-proxy-test-target'
-const legacyTarget = {id: 'openai', label: 'OpenAI'}
+const protocolName = protocol => protocol === 'shadowsocks' ? 'ss' : protocol
+const defaultTargets = [{id:'cloudflare',label:'Cloudflare'},{id:'github',label:'GitHub'},{id:'openai',label:'OpenAI'}]
+const renderers = {overview:overviewView,nodes:nodesView,routing:routingView,subscriptions:subscriptionsView,guard:guardView}
+
+function preference(key) {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+function remember(key,value) {
+  try { localStorage.setItem(key,value) } catch { /* The preference still applies for this visit. */ }
+}
+function hashView() {
+  const hash = location.hash.slice(1)
+  if (hash === 'subs' || hash === 'sources') return 'subscriptions'
+  if (hash === 'logs') return 'guard'
+  return Object.hasOwn(views,hash) ? hash : 'overview'
+}
 
 const state = {
-  tab: 'nodes',
-  status: null,
-  nodes: [],
-  subscriptions: [],
-  routing: null,
-  probeTargets: [],
-  probeTarget: null,
-  filter: {available: false, source: ''},
-  busy: initialMessage,
-  error: null,
+  page:hashView(),
+  theme:preference(themePreference) === 'light' ? 'light' : 'dark',
+  status:null,
+  routing:null,
+  routingDraft:null,
+  routingExpanded:false,
+  nodes:[],
+  subscriptions:[],
+  traffic:null,
+  guard:null,
+  guardDraft:null,
+  logLines:[],
+  logQuery:'',
+  probeTargets:defaultTargets,
+  probeTarget:preference(probePreference),
+  nodeQuery:'',
+  nodeStatus:'all',
+  nodeSort:'latency',
+  ruleInput:'',
+  ruleResult:null,
+  busy:false,
+  error:'',
 }
 
-let locked = []
 let modal = null
+let openingFocus
 let noticeTimer
-let openingButton
+let locked = []
+let trafficPending = false
+let observabilityPending = false
+let lastGuardFetch = 0
+document.documentElement.dataset.theme = state.theme
 
-function applyTheme(choice) {
-  document.documentElement.dataset.theme = choice === 'system' ? (darkMode.matches ? 'dark' : 'light') : choice
-  themeSelect.value = choice
-}
-
-try {
-  const saved = localStorage.getItem('nas-xray-proxy-theme')
-  applyTheme(['system', 'light', 'dark'].includes(saved) ? saved : 'system')
-  state.probeTarget = localStorage.getItem(probePreference)
-} catch {
-  applyTheme('system')
-}
-
-themeSelect.addEventListener('change', () => {
-  const theme = themeSelect.value
-  applyTheme(theme)
-  try {
-    localStorage.setItem('nas-xray-proxy-theme', theme)
-  } catch {
-    // The theme still applies for this visit.
-  }
-})
-darkMode.addEventListener('change', () => {
-  if (themeSelect.value === 'system') applyTheme('system')
-})
-
-function announce(message) {
-  byId('announcement').textContent = message
-}
-
+function announce(message) { byId('announcement').textContent = message }
 function notice(message, error = false, persistent = false) {
   const element = byId('notice')
-  element.textContent = message
-  element.classList.toggle('error', error)
+  element.textContent = message || ''
+  element.classList.toggle('error',error)
   element.hidden = !message
   clearTimeout(noticeTimer)
-  if (message && !error && !persistent) noticeTimer = setTimeout(() => { element.hidden = true }, 5500)
+  if (message && !error && !persistent) noticeTimer = setTimeout(()=> { element.hidden = true },5500)
 }
-
 function errorMessage(error) {
   if (error instanceof TypeError) return '暂时无法连接管理服务，请稍后重试。'
-  const message = String(error?.message || '')
-    .replace(/(?:https?|ss|vmess|vless|trojan):\/\/\S+/gi, '（链接已隐藏）')
-    .replace(/\b[A-Za-z0-9_-]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}\b/g, '（标识已隐藏）')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
-  return message.slice(0, 220) || '操作未完成，请重试。'
-}
-
-function resultMessage(result, target) {
-  const {text} = describeProbe(result)
-  const detail = [result?.statusCode && `HTTP ${result.statusCode}`, describeProbeRoute(result?.route)].filter(Boolean).join(' · ')
-  return `${target.label} 实测 · ${text}${detail ? `（${detail}）` : ''}`
-}
-
-function readRouting(form) {
-  const data = new FormData(form)
-  return {
-    proxyPort: data.get('proxyPort'),
-    mode: data.get('mode'),
-    socksEnabled: data.has('socksEnabled'),
-    socksPort: data.get('socksPort'),
-    groups: data.getAll('groups'),
-    domains: data.get('domains'),
-    unmatched: data.get('unmatched'),
-  }
-}
-
-function routingPayload(form) {
-  const values = readRouting(form)
-  return {
-    ...values,
-    proxyPort: Number(values.proxyPort),
-    socksPort: Number(values.socksPort) || state.routing.socksPort || 10821,
-    domains: [...new Set(values.domains.split(/[\n,，]/).map(domain => domain.trim()).filter(Boolean))],
-  }
+  return String(error?.message || '')
+    .replace(/(?:https?|ss|vmess|vless|trojan):\/\/\S+/gi,'（链接已隐藏）')
+    .replace(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/gi,'（标识已隐藏）')
+    .replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,220) || '操作未完成，请重试。'
 }
 
 function focusKey(element) {
-  if (!element) return
+  if (!element) return null
   if (element.id) return {id:element.id}
-  if (element.dataset.action) return {action:element.dataset.action, target:element.dataset.id}
-  if (element.name) return {name:element.name, value:element.value}
+  if (element.dataset.action) return {action:element.dataset.action,item:element.dataset.id,root:element.closest('[id]')?.id}
+  if (element.dataset.nav) return {nav:element.dataset.nav,root:element.closest('nav')?.id}
+  if (element.name) return {name:element.name,root:element.form?.id}
+  return null
 }
 
-function restoreFocus(root, key) {
+function restoreFocus(key) {
   if (!key) return
-  let element
-  if (key.id) element = byId(key.id)
-  else if (key.action) element = [...root.querySelectorAll('[data-action]')].find(item => item.dataset.action === key.action && item.dataset.id === key.target)
-  else if (key.name) element = [...root.querySelectorAll('[name]')].find(item => item.name === key.name && item.value === key.value)
-  if (element && !element.disabled && !element.closest('[hidden]')) element.focus({preventScroll: true})
+  const scope = byId(key.root) || document
+  let target
+  if (key.id) target = byId(key.id)
+  else if (key.action) target = [...scope.querySelectorAll('[data-action]')].find(el=>el.dataset.action===key.action&&el.dataset.id===key.item)
+  else if (key.nav) target = [...scope.querySelectorAll('[data-nav]')].find(el=>el.dataset.nav===key.nav)
+  else if (key.name) target = [...scope.querySelectorAll('[name]')].find(el=>el.name===key.name)
+  if (target && !target.disabled && target.getClientRects().length) target.focus({preventScroll:true})
 }
 
-function render({resetRouting = false} = {}) {
-  const panel = panels[state.tab]
-  const focus = panel.contains(document.activeElement) ? focusKey(document.activeElement) : null
-  const form = byId('routing-form')
-  const draft = !resetRouting && form && state.tab === 'routing' ? readRouting(form) : null
+function renderChrome() {
+  byId('brand').innerHTML = brandView(state.status)
+  byId('desktop-nav').innerHTML = navView(state.page,state.nodes.length)
+  byId('mobile-nav').innerHTML = navView(state.page,state.nodes.length,true)
+  byId('page-title').textContent = views[state.page][0]
+  const mode = byId('top-modes')
+  mode.hidden = !state.routing
+  mode.innerHTML = state.routing ? modeView(state.routing.mode) : ''
+  byId('top-tools').innerHTML = topTools(state.status,state.theme)
+}
+
+function render() {
+  const focus = dialog.open ? null : focusKey(document.activeElement)
+  renderChrome()
   if (!state.status) {
-    panel.innerHTML = state.error
-      ? `<section class="card">${empty('activity', '暂时无法读取代理状态', state.error, button('重新读取', 'retry', {kind:'primary', glyph:'refresh'}))}</section>`
+    view.innerHTML = state.error
+      ? `<section class="card">${empty('activity','暂时无法读取代理状态',state.error,button('重新读取','retry',{kind:'brand'}))}</section>`
       : '<section class="card empty"><p class="busy" role="status">正在读取代理状态…</p></section>'
-  } else {
-    const view = {nodes: nodesView, sources: sourceView, routing: routingView}[state.tab]
-    panel.innerHTML = view({...state, busy:null}, draft)
-  }
-  restoreFocus(panel, focus)
+  } else view.innerHTML = renderers[state.page](state)
+  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic)
+  restoreFocus(focus)
   syncBusyControls()
 }
 
-function selectTab(name, {focus = false} = {}) {
-  if (!Object.hasOwn(panels, name)) return
-  state.tab = name
-  for (const tab of tabs) {
-    const active = tab.dataset.tab === name
-    tab.setAttribute('aria-selected', String(active))
-    tab.tabIndex = active ? 0 : -1
-    panels[tab.dataset.tab].hidden = !active
-    if (active && focus) tab.focus()
-  }
+function navigate(page, {hash = true} = {}) {
+  if (!Object.hasOwn(views,page) || state.page === page) return
+  state.page = page
+  if (hash) history.replaceState(null,'','#'+page)
   render()
+  main.scrollTop = 0
+  if (page === 'guard' && state.status) void refreshGuard()
 }
-
-byId('tabs').addEventListener('keydown', event => {
-  const current = tabs.indexOf(event.target)
-  if (current < 0) return
-  const next = {
-    ArrowRight: (current + 1) % tabs.length,
-    ArrowLeft: (current + tabs.length - 1) % tabs.length,
-    Home: 0,
-    End: tabs.length - 1,
-  }[event.key]
-  if (next === undefined) return
-  event.preventDefault()
-  selectTab(tabs[next].dataset.tab, {focus:true})
-})
+window.addEventListener('hashchange',()=>navigate(hashView(),{hash:false}))
 
 async function loadData() {
-  const [status, list, subs, configuration] = await Promise.all([
-    request('status'), request('nodes'), request('subscriptions'), request('routing'),
+  const [status,list,subs,configuration] = await Promise.all([
+    request('status'),request('nodes'),request('subscriptions'),request('routing'),
   ])
   state.status = status
   state.nodes = list.nodes
   state.subscriptions = subs.subscriptions
   state.routing = configuration.routing
-  state.probeTargets = status.probeTargets?.length ? status.probeTargets : [legacyTarget]
-  if (!state.probeTargets.some(target => target.id === state.probeTarget)) {
-    const existingPreset = state.routing.mode === 'domains' && ['openai', 'github'].find(id => state.routing.groups?.includes(id))
-    state.probeTarget = [existingPreset, 'cloudflare', state.probeTargets[0].id]
-      .find(id => state.probeTargets.some(target => target.id === id))
+  state.probeTargets = status.probeTargets?.length ? status.probeTargets : defaultTargets
+  if (!state.probeTargets.some(item=>item.id===state.probeTarget)) {
+    const preset = state.routing.mode === 'domains' && ['openai','github'].find(id=>state.routing.groups?.includes(id))
+    state.probeTarget=[preset,'cloudflare',state.probeTargets[0].id].find(id=>state.probeTargets.some(item=>item.id===id))
   }
-  if (state.filter.source && !state.nodes.some(node => (node.sourceName || '手动') === state.filter.source)) state.filter.source = ''
+}
+
+function trafficData(data) {
+  return {
+    available:data.available ?? data.supported,
+    uptimeSec:data.uptimeSec,
+    rates:data.rates || {uplink:data.upBps,downlink:data.downBps},
+    totals:data.totals || {uplink:data.totalUpBytes,downlink:data.totalDownBytes},
+    samples:data.samples || data.series?.map(point=>({at:point.ts,uplink:point.upBps,downlink:point.downBps})),
+  }
+}
+async function refreshTraffic() {
+  if (document.hidden || trafficPending || !state.status) return
+  trafficPending = true
+  try { state.traffic = trafficData(await request('traffic')) }
+  catch { state.traffic = null }
+  finally { trafficPending = false }
+  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic)
+  const card = byId('overview-traffic')
+  if (card) card.innerHTML = overviewTraffic(state.traffic,state.status)
+}
+
+function renderLogs() {
+  const terminal = byId('log-term')
+  if (!terminal) return
+  const nearEnd = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight < 10
+  const next = filteredLogs(state) || '暂无匹配记录。'
+  if (terminal.textContent === next) return
+  terminal.textContent = next
+  if (nearEnd) terminal.scrollTop = terminal.scrollHeight
+}
+
+async function readGuard() {
+  const data = await request('guard')
+  state.guard = data.guard ?? data
+}
+async function readLogs() {
+  const data = await request('logs')
+  state.logLines = (Array.isArray(data.lines) ? data.lines : []).filter(line=>typeof line==='string').slice(-100)
+}
+async function refreshGuard() {
+  if (document.hidden || observabilityPending || state.busy || !state.status) return
+  observabilityPending = true
+  lastGuardFetch = Date.now()
+  const initial = !state.guard
+  try {
+    await Promise.all([readGuard(),readLogs()])
+    if (state.page !== 'guard') return
+    if (initial && !state.guardDraft) render()
+    else {
+      byId('guard-summary').innerHTML = guardSummary(state.guard)
+      renderLogs()
+    }
+  } catch { /* A later manual refresh can retry. */ }
+  finally { observabilityPending = false }
 }
 
 async function initialize() {
-  state.busy = initialMessage
-  state.error = null
+  state.error = ''
   render()
   try {
     await loadData()
-  } catch (error) {
-    state.error = errorMessage(error)
-  } finally {
-    state.busy = null
-    render()
+  } catch (error) { state.error = errorMessage(error) }
+  render()
+  if (state.status) {
+    void refreshTraffic()
+    if (state.page === 'guard') void refreshGuard()
   }
 }
+setInterval(()=>{
+  if (document.hidden) return
+  void refreshTraffic()
+  if (state.page === 'guard' && Date.now() - lastGuardFetch >= 5000) void refreshGuard()
+},2000)
+document.addEventListener('visibilitychange',()=>{
+  if (!document.hidden) {
+    void refreshTraffic()
+    if (state.page === 'guard') void refreshGuard()
+  }
+})
 
 function syncBusyControls() {
   if (!state.busy) return
-  const actions = panels[state.tab].querySelectorAll('button[data-action]:not([data-action^="copy-"]):not([data-action="go-sources"]):not([data-action="reset-filter"]), [data-busy-lock]')
-  const fields = dialog.open ? dialog.querySelectorAll('input, select, textarea, button') : []
-  for (const element of [...actions, ...fields]) {
+  const controls = document.querySelectorAll('[data-action]:not([data-action^="copy-"]):not([data-action="theme"]):not([data-action="filter-nodes"]):not([data-action="reset-nodes"]):not([data-action^="go-"]), [data-busy-lock]')
+  const fields = dialog.open ? dialog.querySelectorAll('input,select,textarea,button') : []
+  for (const element of [...controls,...fields]) {
     if (!element.disabled) {
       element.disabled = true
       locked.push(element)
@@ -215,317 +242,387 @@ function syncBusyControls() {
 }
 
 function setBusy(message) {
-  state.busy = message
-  if (message) syncBusyControls()
+  state.busy = Boolean(message)
+  if (state.busy) syncBusyControls()
   else {
-    for (const element of locked) element.disabled = false
+    for (const element of locked) element.disabled=false
     locked = []
   }
   const inside = byId('dialog-busy')
   if (inside) {
-    inside.textContent = message || ''
+    inside.textContent = message
     inside.hidden = !message
-  } else if (message) notice(message, false, true)
+  } else if (message) notice(message,false,true)
   if (message) announce(message)
 }
 
-const post = (path, body = {}) => request(path, {method:'POST', body})
-const patch = (path, body) => request(path, {method:'PATCH', body})
-const remove = path => request(path, {method:'DELETE'})
+const post = (path,body={}) => request(path,{method:'POST',body})
+const patch = (path,body) => request(path,{method:'PATCH',body})
+const remove = (path,body) => request(path,{method:'DELETE',body})
 
-async function perform(task, {progress = '正在处理…', success, refresh = true, dialogAction = false, routingAction = false} = {}) {
-  if (state.busy) return
-  const clicked = focusKey(document.activeElement)
-  const errorId = dialogAction ? 'dialog-error' : (routingAction ? 'routing-error' : null)
-  const errorBox = errorId && byId(errorId)
-  if (errorBox) errorBox.hidden = true
+async function perform(task, {progress = '正在处理…',success,reload = true,close = false,errorId,refresh,finish} = {}) {
+  if (state.busy) return false
+  const focus = close ? openingFocus : focusKey(document.activeElement)
+  const fieldError = close ? 'dialog-error' : errorId
+  if (byId(fieldError)) byId(fieldError).hidden = true
+  let complete = false
   setBusy(progress)
-  let completed = false
-  let result
   try {
-    result = await task()
-    completed = true
-    if (refresh) await loadData()
-    if (dialogAction) dialog.close()
-    setBusy(null)
-    if (refresh) render({resetRouting: routingAction})
-    if (dialogAction) restoreFocus(panels[state.tab], openingButton)
-    else restoreFocus(panels[state.tab], clicked)
-    const message = typeof success === 'function' ? success(result) : success
-    notice(message || '')
+    const result = await task()
+    complete = true
+    if (reload) await loadData()
+    if (refresh) await refresh()
+    if (finish) finish(result)
+    if (close) dialog.close()
+    setBusy('')
+    render()
+    restoreFocus(focus)
+    notice(typeof success === 'function' ? success(result) : success)
+    return true
   } catch (error) {
-    setBusy(null)
-    const message = completed ? '操作已提交，暂时无法更新页面状态。请重新打开页面核对。' : errorMessage(error)
-    if (completed && dialogAction) dialog.close()
-    if (errorBox?.isConnected && !completed) {
-      errorBox.textContent = message
-      errorBox.hidden = false
-    } else notice(message, true)
-    if (errorBox && !dialogAction && !completed) notice('', false)
+    setBusy('')
+    const message = complete ? '操作已提交，暂时无法刷新状态。' : errorMessage(error)
+    if (complete && close) dialog.close()
+    if (!complete && byId(fieldError)) {
+      byId(fieldError).textContent = message
+      byId(fieldError).hidden = false
+      notice('')
+    } else notice(message,true)
+    return false
   }
 }
 
-function openDialog(title, body, options = {}) {
-  openingButton = focusKey(document.activeElement)
-  modal = options.context || null
-  dialog.innerHTML = dialogView(title, body, options)
+function openDialog(title, body, options={}) {
+  openingFocus=focusKey(document.activeElement)
+  modal=options.context || null
+  dialog.innerHTML=dialogView(title,body,options)
   dialog.showModal()
-  const focus = dialog.querySelector('input:not(:disabled), textarea, select:not(:disabled)') || byId('dialog-title')
-  if (focus) {
-    if (focus.tagName === 'H2') focus.setAttribute('tabindex', '-1')
-    focus.focus()
-  }
+  const focus=dialog.querySelector('input:not(:disabled), textarea, select:not(:disabled)') || byId('dialog-title')
+  if (focus?.tagName==='H2') focus.setAttribute('tabindex','-1')
+  focus?.focus()
 }
-
-dialog.addEventListener('cancel', event => {
-  if (state.busy) event.preventDefault()
-})
-
-dialog.addEventListener('close', () => {
+dialog.addEventListener('cancel',event=>{ if (state.busy) event.preventDefault() })
+dialog.addEventListener('close',()=>{
   if (dialog.open) return
-  modal = null
+  modal=null
   dialog.replaceChildren()
 })
 
 function openNode(node) {
-  const edit = Boolean(node)
-  const protocol = protocolName(node?.fields?.protocol || node?.protocol || 'ss')
-  const initial = {...node?.fields, name:node?.name || ''}
+  const edit=Boolean(node)
+  const protocol=protocolName(node?.fields?.protocol || node?.protocol || 'ss')
+  const initial={...node?.fields,name:node?.name || ''}
   for (const name of writeOnly) delete initial[name]
-  if (initial.port == null && node?.port != null) initial.port = node.port
-  const context = {kind:'node', id:node?.id, protocol, initial, baseline:null}
-  openDialog(edit ? '编辑代理节点' : '新增代理节点', manualView(protocol, initial, edit), {
-    submit: edit ? '保存节点' : '添加节点', context,
-  })
-  context.baseline = Object.fromEntries(new FormData(byId('dialog-form')))
+  if (initial.port == null && node?.port != null) initial.port=node.port
+  const context={kind:'node',id:node?.id,protocol,baseline:null}
+  openDialog(edit ? '编辑代理节点' : '新增代理节点',manualView(protocol,initial,edit),{submit:edit?'保存节点':'添加节点',context})
+  context.baseline=Object.fromEntries(new FormData(byId('dialog-form')))
 }
 
-function updateNodeFields(form, target) {
-  if (modal?.kind !== 'node' || !['protocol', 'transport', 'security'].includes(target.name)) return
-  const values = Object.fromEntries(new FormData(form))
-  const changeProtocol = target.name === 'protocol'
+function updateNodeFields(form,target) {
+  if (modal?.kind!=='node' || !['protocol','transport','security'].includes(target.name)) return
+  const values=Object.fromEntries(new FormData(form))
+  const changeProtocol=target.name==='protocol'
   if (changeProtocol) {
-    modal.protocol = target.value
-    const shared = ['name', 'address', 'port']
+    modal.protocol=target.value
     for (const name of Object.keys(values)) {
-      if (!shared.includes(name)) delete values[name]
+      if (!['name','address','port'].includes(name)) delete values[name]
     }
   }
-  const container = byId('protocol-fields')
-  container.innerHTML = nodeFields(modal.protocol, values, !!modal.id)
-  for (const password of container.querySelectorAll('input[type="password"]')) password.value = values[password.name] || ''
+  const container=byId('protocol-fields')
+  container.innerHTML=nodeFields(modal.protocol,values,!!modal.id)
+  for (const password of container.querySelectorAll('input[type="password"]')) password.value=values[password.name] || ''
   if (!changeProtocol) form.elements.namedItem(target.name)?.focus()
 }
 
-function confirm(title, message, action, {danger = false, submit = '确认'} = {}) {
-  openDialog(title, `<p>${escape(message)}</p>`, {submit, danger, context: {kind:'confirm', ...action}})
+function confirm(title,message,task,{submit='确认',danger=false,content='',...options}={}) {
+  openDialog(title,`<p>${escape(message)}</p>${content}`,{submit,danger,context:{kind:'confirm',task,options}})
 }
 
 function importMessage(result) {
-  const added = Number(result?.added) || 0
-  const skipped = Number(result?.skipped) || 0
+  const added=Number(result?.added)||0
+  const skipped=Number(result?.skipped)||0
   return `已导入 ${added} 个节点${skipped ? `，跳过 ${skipped} 个` : ''}。`
 }
 
-async function copyAddress(socks) {
-  const address = socks ? state.status?.socksAddress : state.status?.proxyAddress
-  if (!address) return
-  try {
-    await navigator.clipboard.writeText(address)
-  } catch {
-    const field = document.createElement('textarea')
-    field.className = 'sr-only'
-    field.value = address
-    field.readOnly = true
+async function copyText(value,label) {
+  if (!value) { notice('当前没有可复制的内容。',true); return }
+  try { await navigator.clipboard.writeText(value) }
+  catch {
+    const field=document.createElement('textarea')
+    field.className='sr-only'
+    field.value=value
+    field.readOnly=true
     document.body.append(field)
-    const focus = document.activeElement
+    const focus=document.activeElement
     field.select()
-    let copied = false
-    try {
-      copied = document.execCommand('copy')
-    } catch {
-      // Manual copying remains available when clipboard access is restricted.
-    } finally {
-      field.remove()
-      focus?.focus()
-    }
-    if (!copied) { notice('请长按或选中页面上的代理地址手动复制。', true); return }
+    let copied=false
+    try { copied=document.execCommand('copy') } catch { /* Selection remains available in the UI. */ }
+    finally { field.remove(); focus?.focus() }
+    if (!copied) { notice('请在页面上选中内容手动复制。',true); return }
   }
-  notice(`已复制 ${socks ? 'SOCKS5' : 'HTTP'} 代理地址。`)
-}
-
-async function openLogs() {
-  return perform(async () => {
-    const {lines} = await request('logs')
-    const details = (Array.isArray(lines) ? lines : []).slice(-100).map(line => escape(line)).join('\n')
-    openDialog('独立内核运行日志', '<pre class="logs" tabindex="0">' + (details || '暂无运行日志。') + '</pre>')
-  }, {progress:'正在读取运行日志…', refresh:false})
+  notice('已复制'+label+'。')
 }
 
 function submitDialog(form) {
   if (!modal) return
-  const data = Object.fromEntries(new FormData(form))
-  const progress = '正在保存…'
-  if (modal.kind === 'node') {
-    const {id, protocol, baseline} = modal
-    const fields = Object.fromEntries(Object.entries(data).filter(([name, value]) =>
-      id ? baseline[name] !== value && (!writeOnly.has(name) || value !== '') : value !== ''))
-    if (!id) fields.protocol = protocol
-    for (const key of ['port', 'alterId']) {
-      if (key in fields && fields[key] !== '') fields[key] = Number(fields[key])
-      if (fields[key] === '') delete fields[key]
+  const data=Object.fromEntries(new FormData(form))
+  if (modal.kind==='node') {
+    const {id,protocol,baseline}=modal
+    const fields=Object.fromEntries(Object.entries(data).filter(([name,value])=>
+      id ? baseline[name]!==value && (!writeOnly.has(name)||value!=='') : value!==''))
+    if (!id) fields.protocol=protocol
+    for (const name of ['port','alterId']) if (name in fields) {
+      if (fields[name]==='') delete fields[name]
+      else fields[name]=Number(fields[name])
     }
-    if (id && Object.keys(fields).length === 0) { dialog.close(); notice('节点没有更改。'); return }
-    const task = () => id ? patch(nodePath(id), {fields}) : post('nodes/import', {mode:'manual', fields})
-    perform(task, {progress, success: id ? '已保存节点。' : importMessage, dialogAction:true})
-  } else if (modal.kind === 'import') {
-    const {mode} = modal
-    perform(() => post('nodes/import', {mode, text:data.text.trim()}), {progress:'正在导入节点…', success:importMessage, dialogAction:true})
-  } else if (modal.kind === 'subscription') {
-    perform(() => post('subscriptions', {name:data.name.trim(), url:data.url.trim()}), {
-      progress:'正在拉取订阅并导入节点…',
-      success:'已添加订阅并导入节点。',
-      dialogAction:true,
+    if (id && Object.keys(fields).length===0) { dialog.close(); notice('节点没有更改。'); return }
+    const task=()=>id ? patch(nodePath(id),{fields}) : post('nodes/import',{mode:'manual',fields})
+    perform(task,{progress:'正在保存节点…',success:id?'已保存节点。':importMessage,close:true})
+  } else if (modal.kind==='import') {
+    perform(()=>post('nodes/import',{mode:'auto',text:data.text.trim()}),{progress:'正在导入节点…',success:importMessage,close:true})
+  } else if (modal.kind==='subscription') {
+    perform(()=>post('subscriptions',{name:data.name.trim(),url:data.url.trim()}),{
+      progress:'正在拉取订阅…',success:result=>'已添加订阅。'+importMessage(result),close:true,
     })
-  } else if (modal.kind === 'confirm') {
-    const {task, options} = modal
-    perform(task, {...options, dialogAction:true})
+  } else if (modal.kind==='confirm') {
+    const {task,options}=modal
+    perform(()=>task(data),{...options,close:true})
   }
 }
 
-document.addEventListener('submit', event => {
-  const form = event.target
-  if (form.id !== 'dialog-form' && form.id !== 'routing-form') return
+function routingFormValues(form) {
+  const data=new FormData(form)
+  const values={proxyPort:data.get('proxyPort'),socksPort:data.get('socksPort'),socksEnabled:data.has('socksEnabled')}
+  if (data.has('domains')) Object.assign(values,{groups:data.getAll('groups'),domains:data.get('domains'),unmatched:data.get('unmatched')})
+  return values
+}
+function routingPayload(form) {
+  const values=routingFormValues(form)
+  return {
+    ...values,proxyPort:Number(values.proxyPort),socksPort:Number(values.socksPort)||state.routing.socksPort||10821,
+    ...('domains' in values && {domains:[...new Set(values.domains.split(/[\n,，]/).map(domain=>domain.trim()).filter(Boolean))]}),
+  }
+}
+function aiPayload(form) {
+  const data=new FormData(form)
+  return {aiPolicyEnabled:data.has('aiPolicyEnabled'),aiNodeId:data.get('aiNodeId')||null,aiGroups:data.getAll('aiGroups')}
+}
+function guardPayload(form) {
+  const data=new FormData(form)
+  return {enabled:data.has('enabled'),intervalSec:Number(data.get('intervalSec')),failureThreshold:Number(data.get('failureThreshold')),target:data.get('target')}
+}
+function mergeRoutingDraft(values) {
+  state.routingDraft={...state.routingDraft,...values}
+}
+function dropDraft(keys) {
+  for (const key of keys) delete state.routingDraft?.[key]
+  if (state.routingDraft && !Object.keys(state.routingDraft).length) state.routingDraft=null
+  state.ruleResult=null
+}
+
+document.addEventListener('submit',event=>{
+  const form=event.target
+  if (!['dialog-form','routing-form','ai-form','guard-form','rule-form'].includes(form.id)) return
   event.preventDefault()
   if (state.busy) return
-  if (form.id === 'dialog-form') submitDialog(form)
-  else {
-    const payload = routingPayload(form)
-    perform(() => patch('routing', payload), {
-      progress:'正在应用分流设置…', success:'已保存分流设置。', routingAction:true,
-    })
+  if (form.id==='dialog-form') submitDialog(form)
+  if (form.id==='routing-form') {
+    const data=routingPayload(form)
+    perform(()=>patch('routing',data),{progress:'正在应用入口设置…',success:'已保存端口与域名。',errorId:'routing-error',finish:()=>dropDraft(Object.keys(data))})
+  }
+  if (form.id==='ai-form') {
+    const data=aiPayload(form)
+    perform(()=>patch('routing',data),{progress:'正在应用 AI 策略…',success:'已保存 AI 策略。',errorId:'ai-error',finish:()=>dropDraft(Object.keys(data))})
+  }
+  if (form.id==='guard-form') {
+    const data=guardPayload(form)
+    perform(()=>patch('guard',data),{progress:'正在更新守护设置…',success:'已保存守护设置。',errorId:'guard-error',reload:false,refresh:readGuard,finish:()=>{state.guardDraft=null}})
+  }
+  if (form.id==='rule-form') {
+    state.ruleInput=new FormData(form).get('host').trim()
+    state.ruleResult=null
+    byId('rule-result')?.remove()
+    const host=state.ruleInput
+    perform(()=>post('routing/test',{host}),{reload:false,errorId:'rule-error',progress:'正在检测分流规则…',finish:result=>{
+      state.ruleResult=result
+      state.ruleInput=result.host
+    }})
   }
 })
 
-document.addEventListener('change', event => {
-  const target = event.target
-  if (target.id === 'only-available') {
-    state.filter.available = target.checked
-    render()
-  } else if (target.id === 'source-filter') {
-    state.filter.source = target.value
-    render()
-  } else if (target.id === 'probe-target') {
-    if (!state.probeTargets.some(option => option.id === target.value)) return
-    state.probeTarget = target.value
-    try { localStorage.setItem(probePreference, state.probeTarget) } catch { /* Keep the current selection for this visit. */ }
-    render()
-  } else if (target.id === 'routing-mode') {
-    byId('domain-fields').hidden = target.value !== 'domains'
-    byId('routing-mode-hint').textContent = routingDescription(target.value)
-  } else if (target.id === 'socks-enabled') {
-    const field = byId('socks-field')
-    const input = field.querySelector('input')
-    field.hidden = !target.checked
-    input.required = target.checked
-    if (target.checked && !input.value) input.value = String(state.routing.socksPort || 10821)
-  } else if (dialog.open && target.form?.id === 'dialog-form') {
-    updateNodeFields(target.form, target)
+document.addEventListener('input',event=>{
+  const target=event.target
+  if (target.id==='node-search') {
+    state.nodeQuery=target.value
+    byId('node-grid').innerHTML=cardsView(state)
+    syncBusyControls()
   }
+  if (target.id==='log-search') {
+    state.logQuery=target.value
+    renderLogs()
+  }
+  if (target.id==='rule-host') state.ruleInput=target.value
+  if (target.form?.id==='routing-form') mergeRoutingDraft(routingFormValues(target.form))
+  if (target.form?.id==='ai-form') mergeRoutingDraft(aiPayload(target.form))
+  if (target.form?.id==='guard-form') state.guardDraft=guardPayload(target.form)
 })
 
-document.addEventListener('click', event => {
-  const tab = event.target.closest('[data-tab]')
-  if (tab) { selectTab(tab.dataset.tab); return }
-  const trigger = event.target.closest('[data-action]')
+document.addEventListener('toggle',event=>{
+  if (event.target.matches('details.settings-details')) state.routingExpanded=event.target.open
+},true)
+document.addEventListener('change',async event=>{
+  const target=event.target
+  if (target.hasAttribute('data-probe-target')) {
+    if (!state.probeTargets.some(option=>option.id===target.value)) return
+    state.probeTarget=target.value
+    remember(probePreference,target.value)
+    render()
+  } else if (target.id==='node-sort') {
+    state.nodeSort=target.value
+    byId('node-grid').innerHTML=cardsView(state)
+    syncBusyControls()
+  } else if (target.id==='socks-enabled') {
+    const field=byId('socks-field')
+    field.hidden=!target.checked
+    const input=field.querySelector('input')
+    input.required=target.checked
+    if (target.checked && !input.value) input.value=String(state.routing.socksPort || 10821)
+    mergeRoutingDraft(routingFormValues(target.form))
+  } else if (target.hasAttribute('data-sub-frequency')) {
+    const ok=await perform(()=>patch(subPath(target.dataset.id),{autoRefreshHours:Number(target.value)}),{progress:'正在保存自动更新周期…',success:'已保存自动更新周期。'})
+    if (!ok) render()
+  } else if (target.form?.id==='dialog-form') updateNodeFields(target.form,target)
+})
+
+function probeMessage(result,target) {
+  const {text}=describeProbe(result)
+  const detail=[result?.statusCode && 'HTTP '+result.statusCode,describeProbeRoute(result?.route)].filter(Boolean)
+  return `${target.label} 实测 · ${[text,...detail].join(' · ')}`
+}
+function onProbe(action,id,target) {
+  if (action==='probe-active') return perform(()=>post('proxy/test-active',{target:target.id}),{
+    progress:`正在实测当前入口 · ${target.label}…`,success:result=>probeMessage(result.result,target),
+  })
+  const ids=action==='probe-all' ? [] : [id]
+  return perform(()=>post('nodes/probe',{ids,target:target.id}),{
+    progress:`正在测试节点到 ${target.label} 的连通性…`,
+    success:({results})=>ids.length ? probeMessage(results[0],target)
+      : `已测 ${results.length} 个节点，${results.filter(result=>result.status==='ok').length} 个可访问 ${target.label}。`,
+  })
+}
+
+async function refreshSubscriptions() {
+  let updated=0
+  let failed=0
+  for (const item of state.subscriptions) {
+    try { await post(subPath(item.id)+'/refresh'); updated++ } catch { failed++ }
+  }
+  return {updated,failed}
+}
+
+document.addEventListener('click',event=>{
+  const nav=event.target.closest('[data-nav]')
+  if (nav) { navigate(nav.dataset.nav); return }
+  const trigger=event.target.closest('[data-action]')
   if (!trigger || trigger.disabled) return
-  const {action, id} = trigger.dataset
-  if (action === 'go-sources') { selectTab('sources', {focus:true}); return }
-  if (action === 'reset-filter') {
-    state.filter = {available:false, source:''}
+  const {action,id}=trigger.dataset
+  if (action==='theme') {
+    state.theme=state.theme==='dark'?'light':'dark'
+    document.documentElement.dataset.theme=state.theme
+    remember(themePreference,state.theme)
     render()
-    byId('only-available')?.focus()
     return
   }
-  if (action === 'copy-proxy' || action === 'copy-socks') { copyAddress(action === 'copy-socks'); return }
+  if (action.startsWith('copy-')) {
+    const kind=action.slice(5)
+    const labels={http:' HTTP 代理地址',socks:' SOCKS5 代理地址',env:'环境变量',curl:' curl 命令',logs:'日志'}
+    void copyText(kind==='logs'?filteredLogs(state):connectCommand(state.status,kind),labels[kind])
+    return
+  }
+  if (action==='go-routing' || action==='go-subscriptions') { navigate(action.slice(3)); return }
+  if (action==='filter-nodes' || action==='reset-nodes') {
+    state.nodeStatus=action==='filter-nodes'?id:'all'
+    if (action==='reset-nodes') state.nodeQuery=''
+    render()
+    return
+  }
   if (state.busy) return
-  const node = state.nodes.find(item => item.id === id)
-  const subscription = state.subscriptions.find(item => item.id === id)
+  const node=state.nodes.find(item=>item.id===id)
+  const subscription=state.subscriptions.find(item=>item.id===id)
+  const target=state.probeTargets.find(item=>item.id===state.probeTarget)
   switch (action) {
-    case 'retry': initialize(); break
+    case 'retry': void initialize(); break
     case 'close-dialog': dialog.close(); break
-    case 'logs': openLogs(); break
-    case 'new-node': openNode(); break
-    case 'edit-node': if (node) openNode(node); break
-    case 'import-uri':
-    case 'import-json': {
-      const uri = action === 'import-uri'
-      const mode = uri ? 'uri' : 'xray-json'
-      openDialog(uri ? '粘贴分享链接' : '导入 Xray 节点', importView(mode), {
-        submit:'导入节点', context:{kind:'import', mode},
+    case 'set-mode':
+      if (id!==state.routing.mode) perform(()=>post('routing/mode',{mode:id,target:target.id}),{
+        progress:'正在应用出站模式…',success:'出站模式已切换为「'+routingModes[id][1]+'」。',
+        finish:()=>{state.ruleResult=null},
       })
-      break
-    }
-    case 'new-sub':
-      openDialog('添加订阅', subForm(), {submit:'添加并刷新', context:{kind:'subscription'}})
-      break
-    case 'refresh-sub':
-      if (subscription) perform(() => post(subPath(id) + '/refresh'), {
-        progress:'正在刷新订阅…',
-        success:() => {
-          const {retainedCount} = state.subscriptions.find(item => item.id === id) || {}
-          return retainedCount ? '已刷新。仍在使用的节点已保留。' : '已刷新订阅。'
-        },
-      })
-      break
-    case 'delete-sub':
-      if (subscription) confirm('删除订阅', `确认删除「${subscription.name}」及其节点？正在使用的节点会保留。`, {
-        task:() => remove(subPath(id)), options:{success:'已删除订阅。'},
-      }, {danger:true, submit:'删除订阅'})
-      break
-    case 'delete-node':
-      if (node) confirm('删除节点', `确认删除「${node.name}」？`, {
-        task:() => remove(nodePath(id)), options:{success:'已删除节点。'},
-      }, {danger:true, submit:'删除节点'})
       break
     case 'activate':
-      if (node) confirm('切换使用节点', `即将选用「${node.name}」。切换时，经此入口的连接可能短暂断开。`, {
-        task:() => post(nodePath(id) + '/activate'), options:{progress:'正在校验并切换节点…', success:'已切换节点。'},
-      }, {submit:'切换使用'})
+      if (node) perform(()=>post(nodePath(id)+'/activate'),{progress:'正在切换主出口…',success:'已切换主出口。',finish:()=>{state.ruleResult=null}})
+      break
+    case 'set-ai':
+      if (node && supportsAi(state.routing.mode)) perform(()=>patch('routing',{aiPolicyEnabled:true,aiNodeId:id}),{
+        progress:'正在设置 AI 专用出口…',success:'已设为 AI 专用出口。',finish:()=>dropDraft(['aiPolicyEnabled','aiNodeId']),
+      })
+      break
+    case 'toggle-ai':
+      perform(()=>patch('routing',{aiPolicyEnabled:!state.routing.aiPolicyEnabled}),{
+        progress:'正在应用 AI 策略…',success:'已更新 AI 策略。',finish:()=>dropDraft(['aiPolicyEnabled']),
+      })
+      break
+    case 'probe-active':
+    case 'probe-node':
+    case 'probe-all':
+      if (action!=='probe-node' || node) void onProbe(action,id,target)
+      break
+    case 'pick-fastest':
+      perform(()=>post('nodes/activate-fastest',{target:target.id,probeFirst:true}),{
+        progress:`正在选择到 ${target.label} 最快的可用节点…`,success:'已选择最快可用节点。',finish:()=>{state.ruleResult=null},
+      })
+      break
+    case 'prune':
+      confirm('清理不可达节点',`将移除近期测试 ${target.label} 时失败或受限的节点。主出口和 AI 专用节点会保留。`,
+        ()=>post('nodes/prune-dead',{target:target.id}),{
+          submit:'清理节点',danger:true,progress:'正在清理节点…',
+          success:result=>`已移除 ${result.removedCount ?? (Array.isArray(result.removed)?result.removed.length:Number(result.removed)||0)} 个节点。`,
+        })
+      break
+    case 'new-node': openNode(); break
+    case 'edit-node': if (node) openNode(node); break
+    case 'delete-node':
+      if (node) confirm('删除节点',`确认删除「${node.name}」？`,()=>remove(nodePath(id)),{submit:'删除节点',danger:true,success:'已删除节点。'})
+      break
+    case 'import-quick': openDialog('批量导入节点',importView(),{submit:'导入节点',context:{kind:'import'}}); break
+    case 'new-sub': openDialog('添加订阅',subForm(),{submit:'添加并刷新',context:{kind:'subscription'}}); break
+    case 'refresh-sub':
+      if (subscription) perform(()=>post(subPath(id)+'/refresh'),{progress:'正在刷新订阅…',success:'已刷新订阅。'})
+      break
+    case 'refresh-all-subs':
+      perform(refreshSubscriptions,{progress:'正在刷新全部订阅…',success:({updated,failed})=>`已刷新 ${updated} 条订阅${failed?`，${failed} 条暂未成功`:''}。`})
+      break
+    case 'delete-sub':
+      if (subscription) confirm('删除订阅',`确认删除「${subscription.name}」？`,
+        data=>remove(subPath(id),{removeNodes:!data.keepNodes}),{
+          content:'<label class="choice"><input type="checkbox" name="keepNodes"> 保留这条订阅的全部节点</label>',
+          submit:'删除订阅',danger:true,success:'已删除订阅。',
+        })
       break
     case 'rollback':
-      confirm('切回上一节点', `即将切回「${state.status.previousNodeName || '上一节点'}」。经此入口的连接可能短暂断开。`, {
-        task:() => post('nodes/rollback'), options:{progress:'正在切回上一节点…', success:'已切回上一节点。'},
-      }, {submit:'切回'})
+      confirm('回退上一个节点',`即将切回「${state.status.previousNodeName || '上一节点'}」。通过此入口的连接可能短暂断开。`,
+        ()=>post('nodes/rollback'),{submit:'切回',progress:'正在回退节点…',success:'已切回上一节点。',finish:()=>{state.ruleResult=null}})
       break
     case 'restart':
-      confirm('重启独立内核', '本代理上的连接会短暂中断。', {
-        task:() => post('xray/restart'), options:{progress:'正在重启内核…', success:'已重启内核。'},
-      }, {submit:'重启内核'})
-      break
-    case 'probe-active': {
-      const target = state.probeTargets.find(item => item.id === state.probeTarget)
-      perform(() => post('proxy/test-active', {target:target.id}), {
-        progress:`正在从当前入口访问 ${target.label}…`, success:data => resultMessage(data.result, target),
+      confirm('重启独立 Xray 内核','通过此入口的连接会短暂中断。',()=>post('xray/restart'),{
+        submit:'重启内核',progress:'正在重启内核…',success:'独立内核已重启。',
       })
       break
-    }
-    case 'probe-node': {
-      const target = state.probeTargets.find(item => item.id === state.probeTarget)
-      if (node) perform(() => post('nodes/probe', {ids:[id], target:target.id}), {
-        progress:`正在测试节点能否访问 ${target.label}…`, success:data => resultMessage(data.results?.[0], target),
-      })
+    case 'refresh-logs':
+      perform(()=>Promise.all([readGuard(),readLogs()]),{progress:'正在读取日志…',success:'已刷新日志。',reload:false})
       break
-    }
-    case 'probe-all': {
-      const target = state.probeTargets.find(item => item.id === state.probeTarget)
-      perform(() => post('nodes/probe', {ids:[], target:target.id}), {
-        progress:`正在测试全部节点访问 ${target.label}，现有连接继续运行…`,
-        success:({results}) => `已测 ${results.length} 个节点，${results.filter(result => result.status === 'ok').length} 个可访问 ${target.label}。`,
-      })
-      break
-    }
   }
 })
 
-initialize()
+void initialize()

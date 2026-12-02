@@ -57,7 +57,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (stopping) return
     server.listen(port, values.host)
     await once(server, 'listening')
-    console.log('代理节点管理已启动于 http://127.0.0.1:' + port)
+    service.startGuard()
+    console.log('Xray 代理控制台已启动于 http://127.0.0.1:' + port)
   } catch (error) {
     await stop()
     if (error.code === 'EADDRINUSE') throw new Error('管理端口已被占用。')

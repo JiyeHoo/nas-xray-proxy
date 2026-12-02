@@ -20,10 +20,13 @@ async function setup(t) {
   let candidateCount = 0
   let restartCount = 0
   let shouldFail = false
+  let probeGeneration = 0
+  let clock = Date.now()
   let remote = parseManual(sample('测试订阅节点', 'proxy1.example.com'))
+  let probeResult = (node, target) => ({ nodeId: node.id, status: 'ok', statusCode: target === 'openai' ? 401 : 200, latencyMs: 20 })
   const manager = {
     status: () => ({ running: true, version: '26.11.9' }),
-    probeEndpoint: () => ({ host: '127.0.0.1', port: 32123, secret: pass }),
+    probeEndpoint: () => ({ host: '127.0.0.1', port: 32123, secret: pass + probeGeneration }),
     async restart() { restartCount++ },
     async apply(candidate, previous, persist) {
       candidateCount++
@@ -31,11 +34,9 @@ async function setup(t) {
       persist(candidate)
     },
   }
-  const service = createService({ store, manager, managementPort: 3092,
+  const service = createService({ store, manager, managementPort: 3092, now: () => clock,
     loadSubscription: async () => remote,
-    probeCandidates: async (nodes, endpoint, { target }) => nodes.map(({ id }) => (
-      { nodeId: id, status: 'ok', statusCode: target === 'openai' ? 401 : 200, latencyMs: 20 }
-    )),
+    probeCandidates: async (nodes, endpoint, { target }) => nodes.map(node => probeResult(node, target)),
     probeCurrent: async (port, { target }) => target === 'openai'
       ? { status: 'blocked', statusCode: 403, latencyMs: 32 }
       : { status: 'ok', statusCode: 200, latencyMs: 21 },
@@ -46,6 +47,7 @@ async function setup(t) {
   t.after(async () => {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
+    await service.close()
     await rm(directory, { recursive: true, force: true })
   })
   const base = 'http://127.0.0.1:' + server.address().port
@@ -56,7 +58,8 @@ async function setup(t) {
     })
     return [response.status, await response.json()]
   }
-  return { api, base, directory, setRemote: value => { remote = value },
+  return { api, base, directory, service, advance: ms => { clock += ms }, setRemote: value => { remote = value },
+    setProbeResult: fn => { probeResult = fn }, reloadProbes: () => { probeGeneration++ },
     fail: value => { shouldFail = value }, applies: () => candidateCount, restarts: () => restartCount }
 }
 
@@ -65,10 +68,12 @@ test('mount, health, imports, edits, real-exit test, activation, rollback and re
   const root = base + '/openclaw/apps/xray-proxy/'
   const page = await fetch(root)
   assert.equal(page.status, 200)
-  assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/)
-  assert.doesNotMatch(await page.text(), /(?:href|src)="\/(?!\/)/)
-  assert.equal((await fetch(root + 'styles/app.css')).status, 200)
-  assert.equal((await fetch(root + 'js/main.js')).status, 200)
+  assert.match(page.headers.get('content-security-policy'), /script-src 'self'; style-src 'self'.*frame-ancestors 'none'/)
+  const html = await page.text()
+  assert.doesNotMatch(html, /(?:href|src)="\/(?!\/)|\s(?:style|on\w+)=|<style\b|<script\b(?![^>]*\bsrc=)/i)
+  for (const asset of ['styles/app.css', 'js/main.js', 'js/api.js', 'js/charts.js', 'js/views.js']) {
+    assert.equal((await fetch(root + asset)).status, 200)
+  }
   assert.deepEqual(await (await fetch(base + '/healthz')).json(), { ok: true, xrayRunning: true, proxyPort: 10820 })
   assert.equal((await api('proxy/test-active', 'POST', {}))[0], 409)
 
@@ -200,5 +205,117 @@ test('stores new modes with an older-version fallback and preserves prior routin
   delete stored.routingPreset
   stored.routing = { ...stored.routing, mode: 'domains', groups: ['openai'], unmatched: 'reject' }
   await writeFile(path, JSON.stringify(stored))
-  assert.deepEqual(createStore(directory, options).initial.routing, stored.routing)
+  assert.deepEqual(createStore(directory, options).initial.routing,
+    { ...stored.routing, aiPolicyEnabled: false, aiNodeId: null, aiGroups: ['openai', 'anthropic', 'gemini'] })
+})
+
+test('fast mode switching, AI policy and route diagnostics share the current state', async t => {
+  const { api, setProbeResult } = await setup(t)
+  assert.equal((await api('routing/mode', 'POST', { mode: 'all' }))[0], 409)
+  assert.equal((await api('routing/mode', 'POST', { mode: 'direct' }))[1].routing.mode, 'direct')
+  for (const name of ['慢速线路', '快速线路', 'AI 线路']) {
+    await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'proxy.example.com') })
+  }
+  const [, { nodes: [slow, fast, ai] }] = await api('nodes')
+  setProbeResult(node => ({ nodeId: node.id, status: 'ok', statusCode: 200,
+    latencyMs: node.id === fast.id ? 40 : 80, region: 'JP', exitIpMasked: '104.28.*.*' }))
+  assert.equal((await api('routing/mode', 'POST', { mode: 'all' }))[1].activeNodeId, fast.id)
+  assert.equal((await api('nodes/activate-fastest', 'POST', {}))[1].activeNodeId, fast.id)
+  assert.equal((await api('routing', 'PATCH', { aiPolicyEnabled: true }))[0], 400)
+  assert.equal((await api('routing', 'PATCH', { mode: 'domains', groups: ['github'],
+    aiPolicyEnabled: true, aiNodeId: ai.id, aiGroups: ['openai'] }))[0], 200)
+  assert.equal((await api('status'))[1].aiNode.name, ai.name)
+  const [, aiRoute] = await api('routing/test', 'POST', { host: 'https://api.openai.com/v1/models?demo=private' })
+  assert.equal(aiRoute.nodeId, ai.id)
+  assert.equal(aiRoute.action, 'ai')
+  assert.equal(aiRoute.host, 'api.openai.com')
+  assert.doesNotMatch(JSON.stringify(aiRoute), /private|v1\/models/)
+  assert.equal((await api('routing/test', 'POST', { host: 'github.com' }))[1].nodeId, fast.id)
+  assert.equal((await api('routing/test', 'POST', { host: 'file:///etc/passwd' }))[0], 400)
+  assert.equal((await api('proxy/test-active', 'POST', { target: 'openai' }))[1].result.route, 'ai-node')
+  assert.equal((await api('nodes/' + ai.id, 'DELETE'))[0], 200)
+  assert.equal((await api('status'))[1].routing.aiNodeId, null)
+  assert.equal((await api('status'))[1].activeNodeId, fast.id)
+  assert.equal((await api('nodes'))[1].nodes.find(node => node.id === slow.id).region, 'JP')
+  assert.equal((await api('traffic'))[1].supported, false)
+})
+
+test('automatic failover selects the quickest healthy backup, with an auditable rollback', async t => {
+  const { api, service, setProbeResult } = await setup(t)
+  for (const name of ['主节点', '健康慢线', '健康快线']) {
+    await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'proxy.example.com') })
+  }
+  const [, { nodes: [main, slow, fast] }] = await api('nodes')
+  await api('nodes/' + main.id + '/activate', 'POST', {})
+  const measured = []
+  setProbeResult((node, target) => {
+    measured.push([node.id, target])
+    return { nodeId: node.id, status: node.id === main.id ? 'error' : 'ok', latencyMs: node.id === fast.id ? 45 : 160 }
+  })
+  assert.equal((await api('guard'))[1].enabled, false)
+  assert.equal((await api('guard', 'PATCH', { intervalSec: 5 }))[0], 400)
+  await api('guard', 'PATCH', { enabled: true, failureThreshold: 2, target: 'github' })
+  await service.checkGuard()
+  assert.equal((await api('guard'))[1].consecutiveFailures, 1)
+  await service.checkGuard()
+  const [, status] = await api('status')
+  assert.equal(status.activeNodeId, fast.id)
+  assert.equal(status.previousNodeId, main.id)
+  assert.equal(status.guard.switchCount, 1)
+  assert.match(status.guard.lastSwitchReason, /45 ms/)
+  assert.deepEqual(measured, [main, main, slow, fast].map(({ id }) => [id, 'github']))
+  assert.match((await api('logs'))[1].lines.join('\n'), /自动故障转移.*已切换/)
+  await service.checkGuard()
+  assert.match((await api('guard'))[1].lastSwitchReason, /45 ms/)
+  assert.equal((await api('nodes/rollback', 'POST', {}))[1].activeNodeId, main.id)
+  await api('routing/mode', 'POST', { mode: 'direct' })
+  const before = measured.length
+  await service.checkGuard()
+  assert.equal(measured.length, before)
+})
+
+test('prune protects both exits and only removes recent failures for the chosen target', async t => {
+  const { api, advance, setProbeResult } = await setup(t)
+  for (const name of ['当前主口', '当前 AI 口', '受限', '旧记录', '未测试']) {
+    await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'proxy.example.com') })
+  }
+  const [, { nodes: [main, ai, blocked, stale, untested] }] = await api('nodes')
+  await api('nodes/' + main.id + '/activate', 'POST', {})
+  await api('routing', 'PATCH', { aiPolicyEnabled: true, aiNodeId: ai.id })
+  setProbeResult(node => ({ nodeId: node.id, status: node.id === blocked.id ? 'blocked' : 'error', latencyMs: 160 }))
+  await api('nodes/probe', 'POST', { ids: [stale.id], target: 'github' })
+  advance(16 * 60_000)
+  await api('nodes/probe', 'POST', { ids: [main.id, ai.id, blocked.id], target: 'github' })
+  assert.equal((await api('nodes/prune-dead', 'POST', { target: 'cloudflare' }))[1].removedCount, 0)
+  const [, deleted] = await api('nodes/prune-dead', 'POST', { target: 'github' })
+  assert.deepEqual(deleted, { removed: 1, removedCount: 1, protectedIds: [main.id, ai.id] })
+  assert.deepEqual((await api('nodes'))[1].nodes.map(node => node.id), [main.id, ai.id, stale.id, untested.id])
+})
+
+test('probe results from a replaced kernel cannot mark healthy backups for deletion', async t => {
+  const { api, reloadProbes, setProbeResult } = await setup(t)
+  await api('nodes/import', 'POST', { mode: 'manual', fields: sample('备用节点', 'proxy.example.com') })
+  setProbeResult(node => {
+    reloadProbes()
+    return { nodeId: node.id, status: 'error', latencyMs: 20 }
+  })
+  assert.equal((await api('nodes/probe', 'POST', { target: 'cloudflare' }))[0], 409)
+  assert.equal((await api('nodes/prune-dead', 'POST', { target: 'cloudflare' }))[1].removedCount, 0)
+  assert.equal((await api('nodes'))[1].nodes.length, 1)
+})
+
+test('subscriptions publish quota and scheduling metadata and keep explicitly retained nodes', async t => {
+  const { api, setRemote } = await setup(t)
+  const userinfo = { upload: 1, download: 3, total: 8, expire: 2_000_000_000 }
+  setRemote({ ...parseManual(sample('示例订阅节点', 'proxy.example.com')), userinfo })
+  const [, { id }] = await api('subscriptions', 'POST', { name: '演示订阅', url: subscription })
+  assert.equal((await api('subscriptions/' + id, 'PATCH', { autoRefreshHours: 30 }))[0], 400)
+  const [, { subscription: result }] = await api('subscriptions/' + id, 'PATCH', { name: '新名称', autoRefreshHours: 168 })
+  assert.deepEqual(result.userinfo, userinfo)
+  assert.equal(result.autoRefreshHours, 168)
+  assert.equal(result.lastRefreshedAt, result.updatedAt)
+  assert.equal(result.name, '新名称')
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-subscription-secret|example\.com/)
+  assert.equal((await api('subscriptions/' + id, 'DELETE', { removeNodes: false }))[0], 200)
+  assert.equal((await api('nodes'))[1].nodes[0].subscriptionId, null)
 })

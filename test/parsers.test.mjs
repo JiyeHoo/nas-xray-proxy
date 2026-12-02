@@ -10,6 +10,7 @@ import {
   parseXrayJson,
   validateSubscriptionUrl,
 } from '../src/parsers/index.mjs'
+import { parseSubscriptionUserinfo } from '../src/parsers/subscription.mjs'
 
 const uuid = 'b1af87c8-bbcc-4330-908f-df9cc44a42ad'
 const publicKey = 'A'.repeat(43)
@@ -261,4 +262,35 @@ test('subscription download checks declared and actual size and redacts low-leve
   await assert.rejects(fetchSubscription('https://first.example.com/sub?token=' + secret, {
     resolve: async () => { throw Object.assign(new Error(secret), { statusCode: 400 }) },
   }), (error) => error.code === 'SUBSCRIPTION_FETCH_FAILED' && !error.message.includes(secret))
+})
+
+test('subscription usage header accepts only complete safe integers and permits zero expiry', () => {
+  assert.deepEqual(parseSubscriptionUserinfo('Upload=12; Download = 34; total=9007199254740991; expire=1798761600; extension=1;'), {
+    upload: 12, download: 34, total: Number.MAX_SAFE_INTEGER, expire: 1798761600,
+  })
+  assert.deepEqual(parseSubscriptionUserinfo('upload=0; download=0; total=0; expire=0'), {
+    upload: 0, download: 0, total: 0, expire: null,
+  })
+  for (const header of [
+    null, undefined, {}, '', 'upload=1; download=2; total=3',
+    'upload=-1; download=2; total=3; expire=0', 'upload=1.5; download=2; total=3; expire=0',
+    'upload=1; download=2; total=9007199254740992; expire=0',
+    'upload=1; download=2; total=3; expire=0; Upload=4',
+    'upload=1; download=2; total=3; expire=0, upload=4',
+  ]) assert.equal(parseSubscriptionUserinfo(header), null)
+})
+
+test('subscription download accepts usage metadata only from the final 200 response', async () => {
+  const response = (statusCode, headers, body) => ({ statusCode, headers, body })
+  const earlier = response(307, { location: 'https://8.8.8.8/second', 'subscription-userinfo': 'upload=900; download=900; total=900; expire=1' })
+  for (const header of ['upload=10;download=20;total=100;expire=0', 'upload=-30', undefined]) {
+    const result = await fetchSubscription('https://1.1.1.1/first', {
+      request: fakeRequests([earlier, response(200, { 'Subscription-Userinfo': header }, ss)], []),
+    })
+    assert.equal(result.nodes.length, 1)
+    assert.equal(result.skipped, 0)
+    assert.deepEqual(result.userinfo, header?.includes('total=100') ? {
+      upload: 10, download: 20, total: 100, expire: null,
+    } : null)
+  }
 })

@@ -9,6 +9,7 @@ const staticFiles = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/styles/app.css', ['styles/app.css', 'text/css; charset=utf-8']],
   ['/js/api.js', ['js/api.js', 'text/javascript; charset=utf-8']],
+  ['/js/charts.js', ['js/charts.js', 'text/javascript; charset=utf-8']],
   ['/js/main.js', ['js/main.js', 'text/javascript; charset=utf-8']],
   ['/js/views.js', ['js/views.js', 'text/javascript; charset=utf-8']],
 ])
@@ -71,9 +72,12 @@ function json(res, code, value) {
 function apiRoutes(service) {
   return [
     ['GET', /^status$/, () => service.status()],
+    ['GET', /^traffic$/, () => service.traffic()],
     ['GET', /^nodes$/, () => ({ nodes: service.nodes() })],
     ['POST', /^nodes\/import$/, data => service.importNodes(data)],
     ['POST', /^nodes\/probe$/, data => service.probe(data)],
+    ['POST', /^nodes\/activate-fastest$/, data => service.activateFastest(data)],
+    ['POST', /^nodes\/prune-dead$/, data => service.pruneDead(data)],
     ['POST', /^nodes\/rollback$/, () => service.rollback()],
     ['POST', /^nodes\/([^/]+)\/activate$/, (_, id) => service.activate(id)],
     ['PATCH', /^nodes\/([^/]+)$/, (data, id) => service.edit(id, data)],
@@ -82,9 +86,14 @@ function apiRoutes(service) {
     ['GET', /^subscriptions$/, () => ({ subscriptions: service.subscriptions() })],
     ['POST', /^subscriptions$/, data => service.addSubscription(data)],
     ['POST', /^subscriptions\/([^/]+)\/refresh$/, (_, id) => service.refreshSubscription(id)],
-    ['DELETE', /^subscriptions\/([^/]+)$/, (_, id) => service.removeSubscription(id)],
+    ['PATCH', /^subscriptions\/([^/]+)$/, (data, id) => service.patchSubscription(id, data)],
+    ['DELETE', /^subscriptions\/([^/]+)$/, (data, id) => service.removeSubscription(id, data)],
     ['GET', /^routing$/, () => ({ routing: service.routing() })],
     ['PATCH', /^routing$/, data => service.updateRouting(data)],
+    ['POST', /^routing\/mode$/, data => service.switchMode(data)],
+    ['POST', /^routing\/test$/, data => service.testRoute(data)],
+    ['GET', /^guard$/, () => service.guard()],
+    ['PATCH', /^guard$/, data => service.patchGuard(data)],
     ['POST', /^xray\/restart$/, () => service.restart()],
     ['GET', /^logs$/, () => ({ lines: service.logs() })],
   ]

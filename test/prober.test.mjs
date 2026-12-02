@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { probeActive, probeNodes } from '../src/xray/prober.mjs'
+import { maskExitIp, probeActive, probeNodes } from '../src/xray/prober.mjs'
 import { probeTargets, resolveProbeTarget } from '../src/xray/probe-targets.mjs'
 
 const secret = 'fixture-secret'
@@ -111,7 +111,7 @@ test('active Cloudflare probe uses its fixed path and SNI with no proxy credenti
     assert.equal(request.headers['proxy-authorization'], undefined)
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
     socket.once('data', bytes => {
-      assert.equal(bytes.toString(), 'GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n')
+      assert.equal(bytes.toString(), 'GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n')
       socket.write('HTTP/1.1 20')
       setTimeout(() => socket.end('4 No Content\r\n\r\n'), 10)
     })
@@ -142,4 +142,71 @@ test('bounds the parsed status line and never returns response content', async t
   assert.equal(result.status, 'error')
   assert.equal(result.reason, '测速响应格式无法识别')
   assert.ok(!JSON.stringify(result).includes(secret))
+})
+
+test('Cloudflare traces extract only the masked IPv4 and the region from a close-delimited response', async t => {
+  const address = '104.28.12.34'
+  const port = await mockProxy(t, (_request, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', () => {
+      socket.end('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nloc=JP\r\nip=' + address + '\r\nuag=' + secret)
+    })
+  })
+  const result = await probeActive(port, { target: 'cloudflare', establishTls: testTlsFor('www.cloudflare.com') })
+  assert.equal(result.status, 'ok')
+  assert.equal(result.region, 'JP')
+  assert.equal(result.exitIpMasked, '104.28.*.*')
+  assert.ok(!JSON.stringify(result).includes(address) && !JSON.stringify(result).includes(secret))
+})
+
+test('Cloudflare decodes chunked traces after interim responses and masks compressed IPv6', async t => {
+  const address = '2001:db8::1:2:3'
+  const port = await mockProxy(t, (_request, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', () => {
+      const chunks = ['loc=U', 'S\nip=' + address.slice(0, 6), address.slice(6) + '\n']
+      const body = chunks.map(part => part.length.toString(16) + '\r\n' + part + '\r\n').join('') + '0\r\n\r\n'
+      socket.end('HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + body)
+    })
+  })
+  const result = await probeActive(port, { target: 'cloudflare', establishTls: testTlsFor('www.cloudflare.com') })
+  assert.equal(result.region, 'US')
+  assert.equal(result.exitIpMasked, '2001:db8::*')
+  assert.ok(!JSON.stringify(result).includes(address))
+  assert.equal(maskExitIp('2001::1'), '2001:0::*')
+  assert.equal(maskExitIp('::ffff:192.0.2.1'), '0:0::*')
+  assert.equal(maskExitIp('fe80::1%link'), undefined)
+  assert.equal(maskExitIp('192.0.2.1/24'), undefined)
+})
+
+test('Cloudflare stops at 2 KiB and keeps valid metadata from complete lines only', async t => {
+  const ip = 'ip=104.28.12.34'
+  const prefix = 'loc=DE\n'
+  const bodyLimit = prefix + 'x'.repeat(2048 - prefix.length - ip.length - 1) + '\n' + ip
+  assert.equal(Buffer.byteLength(bodyLimit), 2048)
+  const port = await mockProxy(t, (_request, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 3000\r\n\r\n' + bodyLimit)
+    })
+  })
+  const result = await probeActive(port, { target: 'cloudflare', establishTls: testTlsFor('www.cloudflare.com') })
+  assert.equal(result.status, 'ok')
+  assert.equal(result.region, 'DE')
+  assert.equal(result.exitIpMasked, undefined)
+})
+
+test('failed or stalled Cloudflare traces retain the HTTP classification without raw fields', async t => {
+  const trace = 'loc=SG\nip=104.28.12.34\n'
+  for (const [status, body] of [[403, trace], [200, 'loc=SG']]) {
+    const port = await mockProxy(t, (_request, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      socket.once('data', () => socket.write('HTTP/1.1 ' + status + ' Status\r\nContent-Length: 40\r\n\r\n' + body))
+    })
+    const result = await probeActive(port, { target: 'cloudflare', establishTls: testTlsFor('www.cloudflare.com'), timeoutMs: 50 })
+    assert.equal(result.status, status === 403 ? 'blocked' : 'ok')
+    assert.equal(result.statusCode, status)
+    assert.equal(result.region, undefined)
+    assert.equal(result.exitIpMasked, undefined)
+  }
 })

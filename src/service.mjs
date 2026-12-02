@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { AppError, invalid, missing, conflict } from './errors.mjs'
-import { isId, isObject, maxNodes, maxSubscriptions, validateRouting } from './store.mjs'
+import { defaultGuard, isId, isObject, maxNodes, maxSubscriptions, validateGuard, validateRouting } from './store.mjs'
 import { publicAddress, publicName } from './redact.mjs'
 import { parseUriList, parseXrayJson, parseManual, fetchSubscription, validateSubscriptionUrl, outboundToFields } from './parsers/index.mjs'
 import { probeNodes, probeActive } from './xray/prober.mjs'
-import { routesThroughNode } from './xray/compiler.mjs'
+import { evaluateDomainRule } from './xray/compiler.mjs'
+import { createGuardScheduler, subscriptionNeedsRefresh } from './xray/guard.mjs'
 import { probeTargets, resolveProbeTarget } from './xray/probe-targets.mjs'
 
 const inputFields = new Set(['name', 'protocol', 'address', 'port', 'password', 'uuid', 'method', 'flow', 'security',
   'transport', 'sni', 'fingerprint', 'publicKey', 'shortId', 'path', 'host', 'serviceName', 'alterId', 'cipher'])
 const editFields = new Set(['address', 'password', 'uuid', 'publicKey', 'shortId'])
 const modes = {
+  auto: body => /^[\s\uFEFF]*[{\[]/.test(body.text) ? parseXrayJson(body.text) : parseUriList(body.text),
   uri: body => parseUriList(body.text),
   'xray-json': body => parseXrayJson(body.text),
   manual: body => parseManual(body.fields),
@@ -43,9 +45,12 @@ function namedNodes(parsed, subscriptionId = null) {
 }
 
 const listedProbeTargets = Object.values(probeTargets).map(({ id, label }) => ({ id, label }))
+const probeFreshnessMs = 15 * 60_000
+const refreshHours = [0, 12, 24, 168]
 
 function snapshotProbe(result) {
   if (!result || !['ok', 'blocked', 'degraded', 'error'].includes(result.status)) return null
+  const { region, exitIpMasked } = result
   return {
     status: result.status, latencyMs: Number.isFinite(result.latencyMs) ? Math.round(result.latencyMs) : null,
     statusCode: Number.isInteger(result.statusCode) ? result.statusCode : null,
@@ -53,20 +58,34 @@ function snapshotProbe(result) {
       ok: '目标站点已响应', blocked: '地区或访问策略受限', degraded: '目标有响应，状态异常',
       error: result.reason === '请求超时' ? '请求超时' : '连接失败',
     })[result.status],
+    ...(/^[A-Z]{2}$/.test(region) && { region }),
+    ...(/^(?:\d{1,3}\.\d{1,3}\.\*\.\*|[\da-f]{1,4}:[\da-f]{1,4}::\*)$/i.test(exitIpMasked) && { exitIpMasked }),
   }
 }
 
 export function createService({ store, manager, managementPort, loadSubscription = fetchSubscription,
-  probeCandidates = probeNodes, probeCurrent = probeActive }) {
+  probeCandidates = probeNodes, probeCurrent = probeActive, now = Date.now }) {
   let state = store.initial
   let pending = Promise.resolve()
   let outstanding = false
   let closing = false
   const activeProbes = new Map()
   const results = new Map()
+  const refreshes = new Map()
   const actions = []
+  let guardTask
+  let checkContext
+  const guardMetrics = { lastCheckedAt: null, consecutiveFailures: 0, switchCount: 0, lastReason: null, lastSwitchReason: null }
+  const scheduler = createGuardScheduler({
+    getGuardSettings: () => state.guard ?? defaultGuard,
+    checkGuard,
+    getSubscriptions: () => state.subscriptions,
+    refreshSubscription: id => refreshSubscription(id, { automatic: true }),
+    onRefreshError: () => record('定时刷新订阅失败，已有节点继续保留'),
+    now,
+  })
   function record(text) {
-    actions.push(new Date().toISOString() + ' ' + text)
+    actions.push(new Date(now()).toISOString() + ' ' + text)
     if (actions.length > 100) actions.shift()
   }
   function serialize(operation) {
@@ -79,7 +98,8 @@ export function createService({ store, manager, managementPort, loadSubscription
     if (candidate.nodes.length > maxNodes) throw invalid('最多可同时保留 60 个节点，请先删除不使用的节点。')
     const previous = state
     const proxyShape = data => JSON.stringify({
-      routing: data.routing, activeNodeId: data.activeNodeId, nodes: data.nodes.map(n => [n.id, n.outbound]),
+      routing: data.routing, activeNodeId: data.activeNodeId,
+      nodes: data.nodes.map(n => [n.id, n.outbound]).sort(([a], [b]) => a.localeCompare(b)),
     })
     const affectsProxy = proxyShape(previous) !== proxyShape(candidate)
     try {
@@ -92,10 +112,10 @@ export function createService({ store, manager, managementPort, loadSubscription
     state = candidate
     if (affectsProxy) {
       const old = new Map(previous.nodes.map(node => [node.id, JSON.stringify(node.outbound)]))
-      const current = candidate.nodes.find(node => node.id === candidate.activeNodeId)
+      const selectedChanged = candidate.nodes.some(node =>
+        [candidate.activeNodeId, candidate.routing.aiNodeId].includes(node.id) && old.get(node.id) !== JSON.stringify(node.outbound))
       if (previous.activeNodeId !== candidate.activeNodeId ||
-          JSON.stringify(previous.routing) !== JSON.stringify(candidate.routing) ||
-          (current && old.get(current.id) !== JSON.stringify(current.outbound))) activeProbes.clear()
+          JSON.stringify(previous.routing) !== JSON.stringify(candidate.routing) || selectedChanged) activeProbes.clear()
       for (const node of candidate.nodes) {
         if (old.get(node.id) !== JSON.stringify(node.outbound)) results.delete(node.id)
       }
@@ -119,9 +139,15 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
   function status() {
     const { running, version } = manager.status()
+    const { uptimeSec = 0, statsSupported = false } = manager.trafficStatus?.() ?? {}
     const { activeNodeId, previousNodeId, routing } = state
-    return { running, version, activeNodeId, previousNodeId, routing, probeTargets: listedProbeTargets,
+    const ai = routing.aiPolicyEnabled && state.nodes.find(node => node.id === routing.aiNodeId)
+    const cloudflare = ai && results.get(ai.id)?.cloudflare
+    return { running, version, uptimeSec, statsSupported, activeNodeId, previousNodeId, routing, probeTargets: listedProbeTargets,
       activeProbe: activeProbes.get('openai') ?? null, activeProbes: Object.fromEntries(activeProbes),
+      aiNode: ai ? { id: ai.id, name: ai.name, protocol: ai.outbound.protocol, region: cloudflare?.region ?? null } : null,
+      aiNodeName: state.nodes.find(node => node.id === routing.aiNodeId)?.name ?? null,
+      guard: guard(),
       activeNodeName: state.nodes.find(node => node.id === activeNodeId)?.name ?? null,
       previousNodeName: state.nodes.find(node => node.id === previousNodeId)?.name ?? null,
       proxyAddress: 'http://127.0.0.1:' + routing.proxyPort,
@@ -138,7 +164,8 @@ export function createService({ store, manager, managementPort, loadSubscription
       return { id: node.id, name: node.name, protocol: raw.protocol, port: raw.port,
         addressSummary: publicAddress(raw.address), fields, subscriptionId: node.subscriptionId,
         sourceName: state.subscriptions.find(sub => sub.id === node.subscriptionId)?.name ?? '手动',
-        retained: node.retained, probe: probes.openai ?? null, probes }
+        retained: node.retained, probe: probes.openai ?? null, probes,
+        region: probes.cloudflare?.region ?? null, lastExitIpMasked: probes.cloudflare?.exitIpMasked ?? null }
     })
   }
   async function importNodes(body) {
@@ -180,6 +207,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       getNode(id)
       if (state.activeNodeId === id) throw conflict('请切换到其他节点后再删除当前节点。')
       await commit({ ...state, previousNodeId: state.previousNodeId === id ? null : state.previousNodeId,
+        routing: state.routing.aiNodeId === id ? { ...state.routing, aiNodeId: null, aiPolicyEnabled: false } : state.routing,
         nodes: state.nodes.filter(node => node.id !== id) }, '已删除代理节点')
       return { ok: true }
     })
@@ -200,37 +228,92 @@ export function createService({ store, manager, managementPort, loadSubscription
     outstanding = true
     return Promise.resolve().then(action).finally(() => { outstanding = false })
   }
+  async function measure(selected, target) {
+    if (!selected.length) return []
+    const endpoint = manager.probeEndpoint()
+    if (!endpoint) throw new AppError(503, 'PROBE_UNAVAILABLE', '内核未就绪，无法检测节点。')
+    const detected = await probeCandidates(selected, endpoint, { target })
+    const latest = manager.probeEndpoint()
+    if (latest?.port !== endpoint.port || latest.secret !== endpoint.secret) {
+      throw conflict('测速期间内核已重载，请重新检测节点。')
+    }
+    const checkedAt = new Date(now()).toISOString()
+    return detected.map(item => {
+      const result = snapshotProbe(item)
+      if (result && state.nodes.find(node => node.id === item.nodeId) === selected.find(node => node.id === item.nodeId)) {
+        results.set(item.nodeId, { ...results.get(item.nodeId), [target]: { ...result, checkedAt } })
+      }
+      return { nodeId: item.nodeId, ...result }
+    })
+  }
   function probe(body) {
     const { id: target } = resolveProbeTarget(body.target)
     const ids = body.ids ?? []
     if (!Array.isArray(ids) || ids.length > maxNodes || ids.some(id => !isId(id))) throw invalid('请选择有效节点。')
     return probeOperation(async () => {
       const selected = ids.length ? [...new Set(ids)].map(getNode) : state.nodes
-      if (!selected.length) return { target, results: [] }
-      const endpoint = manager.probeEndpoint()
-      if (!endpoint) throw new AppError(503, 'PROBE_UNAVAILABLE', '内核未就绪，无法检测节点。')
-      const detected = await probeCandidates(selected, endpoint, { target })
-      return { target, results: detected.map(item => {
-        const result = snapshotProbe(item)
-        if (result && state.nodes.find(node => node.id === item.nodeId) === selected.find(node => node.id === item.nodeId)) {
-          results.set(item.nodeId, { ...results.get(item.nodeId), [target]: result })
-        }
-        return { nodeId: item.nodeId, ...result }
-      }) }
+      return { target, results: await measure(selected, target) }
     })
+  }
+  function recentResult(id, target) {
+    const result = results.get(id)?.[target]
+    return result && now() - Date.parse(result.checkedAt) <= probeFreshnessMs ? result : null
+  }
+  function fastest(target, nodes = state.nodes) {
+    let winner = null
+    for (const { id } of nodes) {
+      const result = recentResult(id, target)
+      if (result?.status !== 'ok' || !Number.isFinite(result.latencyMs) || result.latencyMs < 0) continue
+      if (!winner || result.latencyMs < winner.latencyMs) winner = { id, latencyMs: result.latencyMs }
+    }
+    return winner
+  }
+  async function activateFastest(body) {
+    const { id: target } = resolveProbeTarget(body.target ?? 'cloudflare')
+    if (body.probeFirst !== undefined && typeof body.probeFirst !== 'boolean') throw invalid('请选择是否先测速。')
+    if (body.probeFirst && !fastest(target)) await probe({ target })
+    return serialize(() => {
+      const candidate = fastest(target)
+      if (!candidate) throw conflict('暂无可用的测速结果，请先检测节点或选择其他目标。')
+      return select(candidate.id)
+    })
+  }
+  function pruneDead(body) {
+    const { id: target } = resolveProbeTarget(body.target ?? 'cloudflare')
+    return serialize(async () => {
+      const protectedIds = [state.activeNodeId, state.routing.aiNodeId].filter(Boolean)
+      const removed = new Set(state.nodes.filter(node => !protectedIds.includes(node.id) &&
+        ['error', 'blocked'].includes(recentResult(node.id, target)?.status)).map(node => node.id))
+      if (removed.size) await commit({ ...state,
+        nodes: state.nodes.filter(node => !removed.has(node.id)),
+        previousNodeId: removed.has(state.previousNodeId) ? null : state.previousNodeId,
+      }, '已清理 ' + removed.size + ' 个不可达节点')
+      return { removed: removed.size, removedCount: removed.size, protectedIds: [...new Set(protectedIds)] }
+    })
+  }
+  function evaluate(snapshot, host) {
+    return typeof manager.evaluateDomainRule === 'function' ? manager.evaluateDomainRule(snapshot, host) : evaluateDomainRule(snapshot, host)
+  }
+  async function testRoute(body) {
+    const result = await evaluate(state, body.host)
+    const action = ({ 'ai-proxy': 'ai', proxy: 'main' })[result.action] ?? result.action
+    return { ...result, action, rule: result.matchedRule }
   }
   function testActive(body = {}) {
     const target = resolveProbeTarget(body.target)
     return probeOperation(async () => {
       const started = state
       const { mode, proxyPort } = started.routing
-      if (mode !== 'direct' && !started.activeNodeId) throw conflict('请先选择一个代理节点。')
-      if (mode === 'domains' && !routesThroughNode(started.routing, target.host)) {
+      const decision = await evaluate(started, target.host)
+      if (state !== started) throw conflict('分流配置已变化，请重新检测。')
+      const aiRoute = decision.action === 'ai-proxy'
+      if (!aiRoute && mode !== 'direct' && !started.activeNodeId) throw conflict('请先选择一个代理节点。')
+      if (mode === 'domains' && !aiRoute && decision.action !== 'proxy') {
         throw conflict('当前分流规则未将此目标交给选中的节点。可更换检测目标，或对节点单独测速。')
       }
       if (!manager.status().running) throw new AppError(503, 'PROXY_UNAVAILABLE', '独立代理尚未就绪。')
       const checked = snapshotProbe(await probeCurrent(proxyPort, { target: target.id }))
-      const route = mode === 'direct' ? 'direct' : mode === 'bypass-cn' ? 'routing-policy' : 'selected-node'
+      const route = aiRoute ? 'ai-node' : mode === 'direct' ? 'direct' : mode === 'bypass-cn' ? 'routing-policy' : 'selected-node'
       const result = { ...checked, route }
       if (state === started) activeProbes.set(target.id, result)
       return { target: target.id, result }
@@ -246,7 +329,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   function mergeSubscription(input, parsed) {
     const old = state.nodes.filter(node => node.subscriptionId === input.id)
     const byKey = new Map(old.map(node => [nodeKey(node), node]))
-    const protectedIds = new Set([state.activeNodeId, state.previousNodeId])
+    const protectedIds = new Set([state.activeNodeId, state.previousNodeId, state.routing.aiNodeId])
     const incoming = []
     const keys = new Set()
     for (const node of namedNodes(parsed, input.id)) {
@@ -259,7 +342,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       } else incoming.push(match ? { ...node, id: match.id } : node)
     }
     const retained = old.filter(node => protectedIds.has(node.id) && !keys.has(nodeKey(node)))
-    const updated = { ...input, updatedAt: new Date().toISOString() }
+    const updated = { ...input, updatedAt: new Date(now()).toISOString(), userinfo: parsed.userinfo ?? null }
     return {
       ...state, subscriptions: [...state.subscriptions.filter(sub => sub.id !== input.id), updated],
       nodes: [...state.nodes.filter(node => node.subscriptionId !== input.id), ...incoming,
@@ -270,7 +353,8 @@ export function createService({ store, manager, managementPort, loadSubscription
     return state.subscriptions.map(sub => {
       const list = state.nodes.filter(node => node.subscriptionId === sub.id)
       return { id: sub.id, name: sub.name, urlSummary: 'https://[已隐藏]', nodeCount: list.length,
-        updatedAt: sub.updatedAt, retainedCount: list.filter(node => node.retained).length }
+        updatedAt: sub.updatedAt, lastRefreshedAt: sub.updatedAt, retainedCount: list.filter(node => node.retained).length,
+        autoRefreshHours: sub.autoRefreshHours ?? 0, userinfo: sub.userinfo ?? null }
     })
   }
   async function addSubscription(body) {
@@ -287,24 +371,49 @@ export function createService({ store, manager, managementPort, loadSubscription
       return { id, added: parsed.nodes.length, skipped: parsed.skipped }
     })
   }
-  async function refreshSubscription(id) {
-    const sub = getSubscription(id)
-    const parsed = await download(sub.url)
+  function refreshSubscription(id, { automatic = false } = {}) {
+    const currentWork = refreshes.get(id)
+    if (currentWork) return automatic ? currentWork : currentWork.then(result => result ?? refreshSubscription(id))
+    const work = serialize(() => getSubscription(id)).then(async started => {
+      if (automatic && !subscriptionNeedsRefresh(started, now())) return
+      const parsed = await download(started.url)
+      return serialize(async () => {
+        const current = getSubscription(id)
+        if (automatic && !subscriptionNeedsRefresh(current, now())) return
+        const candidate = mergeSubscription(current, parsed)
+        await commit(candidate, automatic ? '已定时刷新订阅' : '已刷新订阅')
+        return { added: parsed.nodes.length, skipped: parsed.skipped,
+          retained: candidate.nodes.filter(node => node.subscriptionId === id && node.retained).length }
+      })
+    }).finally(() => refreshes.delete(id))
+    refreshes.set(id, work)
+    return work
+  }
+  function patchSubscription(id, body) {
+    if (Object.keys(body).some(key => !['name', 'autoRefreshHours'].includes(key))) throw invalid('订阅更新字段无效。')
+    const patch = {}
+    if (Object.hasOwn(body, 'name')) {
+      patch.name = publicName(body.name)
+      if (!patch.name) throw invalid('请填写订阅名称。')
+    }
+    if (Object.hasOwn(body, 'autoRefreshHours')) {
+      if (!refreshHours.includes(body.autoRefreshHours)) throw invalid('请选择有效的自动更新周期。')
+      patch.autoRefreshHours = body.autoRefreshHours
+    }
     return serialize(async () => {
       getSubscription(id)
-      const candidate = mergeSubscription(sub, parsed)
-      await commit(candidate, '已刷新订阅')
-      return { added: parsed.nodes.length, skipped: parsed.skipped,
-        retained: candidate.nodes.filter(node => node.subscriptionId === id && node.retained).length }
+      await commit({ ...state, subscriptions: state.subscriptions.map(sub => sub.id === id ? { ...sub, ...patch } : sub) }, '已更新订阅设置')
+      return { subscription: subscriptions().find(sub => sub.id === id) }
     })
   }
-  function removeSubscription(id) {
+  function removeSubscription(id, body = {}) {
+    if (body.removeNodes !== undefined && typeof body.removeNodes !== 'boolean') throw invalid('请选择是否移除订阅节点。')
     return serialize(async () => {
       getSubscription(id)
-      const retained = new Set([state.activeNodeId, state.previousNodeId])
+      const retained = new Set([state.activeNodeId, state.previousNodeId, state.routing.aiNodeId])
       await commit({
         ...state, subscriptions: state.subscriptions.filter(sub => sub.id !== id),
-        nodes: state.nodes.filter(node => node.subscriptionId !== id || retained.has(node.id))
+        nodes: state.nodes.filter(node => body.removeNodes === false || node.subscriptionId !== id || retained.has(node.id))
           .map(node => node.subscriptionId === id ? { ...node, subscriptionId: null, retained: false } : node),
       }, '已移除订阅')
       return { ok: true }
@@ -312,9 +421,108 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
   function updateRouting(body) {
     return serialize(async () => {
-      await commit({ ...state, routing: validateRouting({ ...state.routing, ...body }, managementPort) }, '已保存分流设置')
+      const routing = validateRouting({ ...state.routing, ...body }, managementPort)
+      if (routing.aiNodeId) getNode(routing.aiNodeId)
+      if (routing.aiPolicyEnabled && !routing.aiNodeId) throw invalid('请先选择 AI 专用节点。')
+      if (routing.aiPolicyEnabled && !routing.aiGroups.length) throw invalid('请至少选择一个 AI 服务组。')
+      await commit({ ...state, routing }, '已保存分流设置')
       return { routing: state.routing }
     })
+  }
+  async function switchMode(body) {
+    const { mode } = body
+    if (!['all', 'bypass-cn', 'domains', 'direct'].includes(mode)) throw invalid('请选择有效的代理模式。')
+    const { id: target } = resolveProbeTarget(body.target ?? 'cloudflare')
+    if (mode !== 'direct' && mode !== state.routing.mode && !state.activeNodeId && !fastest(target) && state.nodes.length) {
+      await probe({ target })
+    }
+    return serialize(async () => {
+      if (mode === state.routing.mode) return status()
+      const routing = validateRouting({ ...state.routing, mode }, managementPort)
+      let { activeNodeId } = state
+      if (mode !== 'direct' && !activeNodeId) {
+        activeNodeId = fastest(target)?.id
+        if (!activeNodeId) throw conflict('请先导入节点并测速，或手动选择一个节点。')
+      }
+      await commit({ ...state, routing, activeNodeId }, '已切换代理模式')
+      return status()
+    })
+  }
+  async function traffic() {
+    const result = await manager.traffic?.() ?? { supported: false, running: manager.status().running,
+      uptimeSec: 0, upBps: 0, downBps: 0, totalUpBytes: 0, totalDownBytes: 0, series: [] }
+    return { ...result, available: result.supported,
+      totals: { uplink: result.totalUpBytes, downlink: result.totalDownBytes },
+      rates: { uplink: result.upBps, downlink: result.downBps },
+      samples: result.series.map(({ ts, upBps, downBps }) => ({ at: ts, uplink: upBps, downlink: downBps })) }
+  }
+  function guard() {
+    return { ...(state.guard ?? defaultGuard), ...guardMetrics,
+      lastCheckAt: guardMetrics.lastCheckedAt, failoversCount: guardMetrics.switchCount }
+  }
+  function patchGuard(body) {
+    return serialize(async () => {
+      const settings = validateGuard({ ...(state.guard ?? defaultGuard), ...body })
+      if (JSON.stringify(settings) !== JSON.stringify(state.guard)) {
+        await commit({ ...state, guard: settings }, '已更新自动故障转移设置')
+        guardMetrics.consecutiveFailures = 0
+        guardMetrics.lastReason = null
+        checkContext = undefined
+        scheduler.reschedule()
+      }
+      return guard()
+    })
+  }
+  async function runGuard() {
+    const started = state
+    const settings = started.guard ?? defaultGuard
+    const current = started.nodes.find(node => node.id === started.activeNodeId)
+    if (!settings.enabled || started.routing.mode === 'direct' || !current || !manager.status().running || outstanding) return
+    const context = JSON.stringify([current.id, current.outbound, started.routing.mode, settings])
+    if (checkContext !== context) {
+      checkContext = context
+      guardMetrics.consecutiveFailures = 0
+      guardMetrics.lastReason = null
+    }
+    await probeOperation(async () => {
+      const [checked] = await measure([current], settings.target)
+      if (state !== started || !checked?.status) return
+      guardMetrics.lastCheckedAt = new Date(now()).toISOString()
+      if (checked.status === 'ok') {
+        guardMetrics.consecutiveFailures = 0
+        guardMetrics.lastReason = '主节点通过连通性检测'
+        return
+      }
+      const failures = Math.min(settings.failureThreshold, guardMetrics.consecutiveFailures + 1)
+      guardMetrics.consecutiveFailures = failures
+      guardMetrics.lastReason = '主节点未通过连通性检测'
+      if (failures < settings.failureThreshold) return
+      const candidates = started.nodes.filter(node => node.id !== current.id)
+      const checkedCandidates = await measure(candidates, settings.target)
+      return serialize(async () => {
+        if (state !== started) return
+        const verified = new Set(checkedCandidates.filter(result => result.status === 'ok').map(result => result.nodeId))
+        const candidate = fastest(settings.target, candidates.filter(node => verified.has(node.id)))
+        if (!candidate) {
+          guardMetrics.lastReason = '本轮无可用备用节点'
+          record('自动故障转移未找到可用备用节点')
+          return
+        }
+        await select(candidate.id)
+        guardMetrics.switchCount++
+        guardMetrics.consecutiveFailures = 0
+        guardMetrics.lastReason = '连续 ' + failures + ' 次检测失败，已切换至 ' + candidate.latencyMs + ' ms 的可用节点'
+        guardMetrics.lastSwitchReason = guardMetrics.lastReason
+        record('自动故障转移：' + guardMetrics.lastReason)
+      })
+    })
+  }
+  function checkGuard() {
+    if (!guardTask) guardTask = runGuard().catch(() => {
+      guardMetrics.lastReason = '本轮巡检未完成'
+      record('自动故障转移巡检未完成')
+    }).finally(() => { guardTask = undefined })
+    return guardTask
   }
   function restart() {
     return serialize(async () => {
@@ -326,7 +534,9 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
 
   return { status, nodes, importNodes, edit, remove, activate: id => serialize(() => select(id)), rollback,
-    probe, testActive, subscriptions, addSubscription, refreshSubscription, removeSubscription,
-    routing: () => state.routing, updateRouting, restart, logs: () => [...(manager.logs?.() ?? []), ...actions].slice(-100),
-    close() { closing = true; return pending } }
+    probe, activateFastest, pruneDead, testActive, subscriptions, addSubscription, refreshSubscription, patchSubscription, removeSubscription,
+    routing: () => state.routing, updateRouting, switchMode, testRoute, traffic, guard, patchGuard, checkGuard,
+    startGuard: () => scheduler.start(), restart,
+    logs: () => [...(manager.logs?.() ?? []), ...actions].sort().slice(-100),
+    async close() { await scheduler.close(); closing = true; await pending } }
 }

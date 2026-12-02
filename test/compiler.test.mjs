@@ -9,7 +9,8 @@ import { dirname, join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { compileXray, routesThroughNode } from '../src/xray/compiler.mjs'
+import { compileXray, evaluateDomainRule, routesThroughNode } from '../src/xray/compiler.mjs'
+import { loadGeoMatcher } from '../src/xray/geo.mjs'
 
 const nodes = ['one', 'two'].map(id => ({ id, outbound: { protocol: 'shadowsocks', tag: 'regenerate' } }))
 const routing = {
@@ -70,6 +71,81 @@ test('direct mode sends both business listeners direct and preserves the authent
     type: 'field', inboundTag: ['proxy-http', 'proxy-socks'], outboundTag: 'direct',
   })
   assert.equal(routesThroughNode(policy, 'api.openai.com'), false)
+})
+
+test('AI routes run after private protection and before mainland and main policies', () => {
+  const settings = { aiPolicyEnabled: true, aiNodeId: 'one', aiGroups: ['openai', 'gemini'] }
+  for (const mode of ['bypass-cn', 'domains', 'all', 'direct']) {
+    const policy = { ...routing, ...settings, mode }
+    const configured = compileXray({ ...state, routing: policy }, options)
+    const business = configured.routing.rules.filter(rule => rule.inboundTag.includes('proxy-http'))
+    const dedicated = business.findIndex(rule => rule.outboundTag === 'node_one')
+    assert.equal(dedicated, { 'bypass-cn': 1, domains: 0, all: -1, direct: -1 }[mode])
+    if (dedicated !== -1) assert.ok(business[dedicated].domain.includes('domain:openai.com'))
+    if (mode === 'bypass-cn') {
+      assert.deepEqual(business[0].ip, ['geoip:private'])
+      assert.deepEqual(business[dedicated + 1].domain, ['geosite:cn'])
+    }
+  }
+  const same = compileXray({ ...state, routing: { ...routing, ...settings, aiNodeId: state.activeNodeId } }, options)
+  const missing = compileXray({ ...state, routing: { ...routing, ...settings, aiNodeId: 'gone' } }, options)
+  for (const config of [same, missing]) assert.equal(config.routing.rules.filter(rule => rule.inboundTag.includes('proxy-http')).length, 2)
+})
+
+test('domains keeps the AI allowlist on the main route when the two roles share a node', () => {
+  const policy = { ...routing, groups: ['github'], domains: [], aiPolicyEnabled: true, aiNodeId: state.activeNodeId,
+    aiGroups: ['openai'] }
+  const current = { ...state, routing: policy }
+  const configured = compileXray(current, options)
+  const business = configured.routing.rules.filter(rule => rule.inboundTag.includes('proxy-http'))
+  assert.equal(business.length, 2)
+  assert.equal(business[0].outboundTag, 'node_two')
+  assert.ok(business[0].domain.includes('domain:openai.com'))
+  assert.ok(business[0].domain.includes('domain:github.com'))
+  const matched = evaluateDomainRule(current, 'api.openai.com')
+  assert.equal(matched.action, 'proxy')
+  assert.equal(matched.nodeId, 'two')
+  assert.match(matched.matchedRule, /AI 服务走主节点.*OpenAI/)
+  assert.equal(evaluateDomainRule(current, 'api.anthropic.com').action, 'reject')
+})
+
+test('stats listener is internal and first routed to only the StatsService', () => {
+  const statsPort = 13242
+  const config = compileXray(state, { ...options, statsPort })
+  assert.deepEqual(config.api, { tag: 'api', services: ['StatsService'] })
+  assert.deepEqual(config.stats, {})
+  assert.equal(config.policy.system.statsInboundUplink, true)
+  assert.equal(config.policy.system.statsInboundDownlink, true)
+  assert.deepEqual(config.inbounds.find(inbound => inbound.port === statsPort), {
+    protocol: 'dokodemo-door', listen: '127.0.0.1', port: statsPort, tag: 'api-in', settings: { address: '127.0.0.1' },
+  })
+  assert.deepEqual(config.routing.rules[0], { type: 'field', inboundTag: ['api-in'], outboundTag: 'api' })
+  assert.throws(() => compileXray(state, { ...options, statsPort: options.probePort }), /统计监听/)
+  assert.throws(() => compileXray(state, { ...options, statsPort: 10808 }), /统计监听/)
+})
+
+test('rule evaluation accepts hosts, IPs and HTTP URLs and matches the compiled priority', () => {
+  const dedicated = { ...state, routing: { ...routing, mode: 'bypass-cn',
+    aiPolicyEnabled: true, aiNodeId: 'one', aiGroups: ['openai'] } }
+  const geo = { isPrivate: ip => ip.startsWith('192.168.'), isChinaIp: ip => ip === '223.5.5.5',
+    isChinaDomain: host => host === 'www.baidu.com' }
+  const toAi = evaluateDomainRule(dedicated, 'https://Api.OpenAI.com/v1/models', { geo, addresses: ['1.1.1.1'] })
+  assert.equal(toAi.action, 'ai-proxy')
+  assert.equal(toAi.nodeId, 'one')
+  assert.equal(toAi.host, 'api.openai.com')
+  assert.match(toAi.matchedRule, /OpenAI/)
+  assert.equal(evaluateDomainRule(dedicated, 'api.openai.com', { geo, addresses: ['192.168.1.1'] }).action, 'direct')
+  assert.equal(evaluateDomainRule(dedicated, 'github.com', { geo }).action, 'proxy')
+  assert.match(evaluateDomainRule(dedicated, 'github.com', { geo }).note, /DNS/)
+  assert.match(evaluateDomainRule(dedicated, '192.168.1.1', { geo }).matchedRule, /private/)
+  assert.match(evaluateDomainRule(dedicated, '223.5.5.5', { geo }).matchedRule, /geoip:cn/)
+  assert.match(evaluateDomainRule(dedicated, 'www.baidu.com', { geo }).matchedRule, /geosite:cn/)
+  assert.equal(evaluateDomainRule({ ...state, routing: { ...routing, mode: 'direct' } }, 'github.com').action, 'direct')
+  assert.equal(evaluateDomainRule({ ...state, routing: { ...routing, mode: 'all' } }, 'github.com').action, 'proxy')
+  assert.equal(evaluateDomainRule({ ...state, activeNodeId: null }, 'api.openai.com').action, 'reject')
+  for (const input of ['*.example.com', 'https://user:password@example.com/a', 'file:///tmp/config', 'a b']) {
+    assert.throws(() => evaluateDomainRule(state, input), { status: 400 })
+  }
 })
 
 test('fails closed by default, and direct for unmatched is explicit', () => {
@@ -207,4 +283,7 @@ test('official Geo assets route China domains, IPs and private LAN direct', {
   const targets = ['www.baidu.com', '223.5.5.5', '192.168.1.7', 'github.com']
   const results = await Promise.all(targets.map(target => readThrough(proxyPort, undefined, target + ':443')))
   assert.deepEqual(results.map(result => result[1]), ['direct backend', 'direct backend', 'direct backend', 'node backend'])
+  const geo = await loadGeoMatcher(geoAssets)
+  assert.deepEqual(targets.map(target => evaluateDomainRule({ ...state, routing: domains }, target, { geo }).action),
+    ['direct', 'direct', 'direct', 'proxy'])
 })

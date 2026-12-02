@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createServer as createHttpServer, request } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -166,4 +167,32 @@ test('loads packaged Geo assets from the Xray binary directory, outside the user
   assert.equal(await connect(state.routing.proxyPort), true)
   const config = JSON.parse(await readFile(join(home, 'xray.config.json'), 'utf8'))
   assert.equal(config.routing.domainStrategy, 'IPOnDemand')
+})
+
+test('reads real business bytes through the pinned StatsService listener', {
+  skip: !process.env.XRAY_TEST_BINARY,
+}, async t => {
+  const { home, binary, state } = await fixture(t, true)
+  const manager = createXrayManager({ home, binary, managementPort: 3092 })
+  t.after(() => manager.stop())
+  const http = createHttpServer((_req, res) => res.end('x'.repeat(4096)))
+  const receiverPort = await listen(http)
+  t.after(() => new Promise(resolve => http.close(resolve)))
+  await manager.start({ ...state, routing: { ...state.routing, mode: 'direct' } })
+  await new Promise((resolve, reject) => {
+    const target = `${host}:${receiverPort}`
+    const req = request({ host, port: state.routing.proxyPort, path: `http://${target}/`, headers: { Host: target },
+      agent: false, signal: AbortSignal.timeout(2000) }, res => { res.resume(); res.once('end', resolve) })
+    req.once('error', reject)
+    req.end()
+  })
+  const sample = await manager.traffic()
+  assert.equal(sample.supported, true)
+  assert.equal(sample.running, true)
+  assert.ok(sample.totalDownBytes >= 4096)
+  assert.ok(sample.totalUpBytes > 0)
+  assert.equal(sample.series.length, 1)
+  assert.equal(manager.trafficStatus().statsSupported, true)
+  await manager.stop()
+  assert.equal((await manager.traffic()).running, false)
 })
