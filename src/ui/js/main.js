@@ -140,6 +140,7 @@ async function loadData() {
     request('status'),request('nodes'),request('subscriptions'),request('routing'),
   ])
   state.status = status
+  state.guard = status.guard ?? state.guard
   state.nodes = list.nodes
   state.subscriptions = subs.subscriptions
   state.routing = configuration.routing
@@ -231,7 +232,7 @@ document.addEventListener('visibilitychange',()=>{
 
 function syncBusyControls() {
   if (!state.busy) return
-  const controls = document.querySelectorAll('[data-action]:not([data-action^="copy-"]):not([data-action="theme"]):not([data-action="filter-nodes"]):not([data-action="reset-nodes"]):not([data-action^="go-"]), [data-busy-lock]')
+  const controls = document.querySelectorAll('[data-action]:not([data-action^="copy-"]):not([data-action="theme"]):not([data-action="filter-nodes"]):not([data-action="reset-nodes"]):not([data-action^="go-"]), [data-busy-lock], :is(#routing-form,#ai-form,#guard-form,#rule-form) :is(input,select,textarea)')
   const fields = dialog.open ? dialog.querySelectorAll('input,select,textarea,button') : []
   for (const element of [...controls,...fields]) {
     if (!element.disabled) {
