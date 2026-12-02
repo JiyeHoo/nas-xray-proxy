@@ -1,0 +1,46 @@
+name: Verify Linux packages
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: ubuntu-24.04
+            target: linux-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and verify the package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          scripts/build-release.sh "$TARGET"
+          version=$(node -p "require('./package.json').version")
+          package="xray-proxy-v$version-$TARGET.tar.gz"
+          (cd dist && shasum -a 256 -c "$package.sha256")
+          staging=$(mktemp -d)
+          tar -xzf "dist/$package" -C "$staging"
+          XRAY_TEST_BINARY="$staging/bin/nas-xray-core" npm test
+          work=$(mktemp -d)
+          "$staging/bin/xray-proxy" --home "$work" --port 18762 --proxy-port 11962 &
+          app_pid=$!
+          trap 'kill -TERM "$app_pid" 2>/dev/null || true; wait "$app_pid" || true' EXIT
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent --max-time 1 http://127.0.0.1:18762/healthz > "$work/health.json"; then break; fi
+            sleep 0.25
+          done
+          node -e "const status=require(process.argv[1]); if (!status.ok || !status.xrayRunning || status.proxyPort!==11962) process.exitCode=1" "$work/health.json"
+          curl --fail --silent http://127.0.0.1:18762/api/v1/status
+          curl --fail --silent http://127.0.0.1:18762/ > /dev/null

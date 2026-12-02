@@ -1,0 +1,300 @@
+import { execFile, fork } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdir, open, rename, rm } from 'node:fs/promises'
+import { createConnection, createServer } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { assertProxyPorts, compileXray, loopback } from './compiler.mjs'
+
+const runFile = promisify(execFile)
+const worker = fileURLToPath(new URL('./worker.mjs', import.meta.url))
+const timeouts = { preflight: 5000, ready: 5000, stop: 3000 }
+
+function problem(status, code, message) {
+  return Object.assign(new Error(message), { status, statusCode: status, code })
+}
+
+function running(record) {
+  return record?.spawned && record.child.exitCode === null && record.child.signalCode === null && !record.failed
+}
+
+function canConnect(port) {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: loopback, port })
+    function finish(connected) {
+      socket.destroy()
+      resolve(connected)
+    }
+    socket.once('error', () => finish(false))
+    socket.once('connect', () => finish(true))
+    socket.setTimeout(300, () => finish(false))
+  })
+}
+
+function availablePort(port) {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen({ host: loopback, port, exclusive: true }, () => {
+      const assigned = server.address().port
+      server.close(error => {
+        if (error) reject(error)
+        else resolve(assigned)
+      })
+    })
+  })
+}
+
+async function flushDirectory(path) {
+  const dir = await open(path, 'r')
+  try {
+    await dir.sync()
+  } catch (error) {
+    if (!['EINVAL', 'ENOTSUP'].includes(error.code)) throw error
+  } finally {
+    await dir.close()
+  }
+}
+
+async function writeCandidate(home, config) {
+  const path = join(home, '.xray-' + randomBytes(12).toString('hex') + '.json')
+  const file = await open(path, 'wx', 0o600)
+  try {
+    try {
+      await file.writeFile(JSON.stringify(config, null, 2) + '\n')
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+  } catch (error) {
+    await rm(path, { force: true })
+    throw error
+  }
+  return path
+}
+
+export function createXrayManager({ binary, home, managementPort }) {
+  const command = resolve(binary)
+  const directory = resolve(home)
+  const configPath = join(directory, 'xray.config.json')
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:PATH|LANG|TZ|TMPDIR|LC_[A-Z_]+)$/.test(name)))
+  env.HOME = directory
+  const log = []
+  let record = null
+  let version = null
+  let tail = Promise.resolve()
+
+  function addLog(message) {
+    log.push(new Date().toISOString() + ' ' + message)
+    if (log.length > 100) log.shift()
+  }
+
+  function sequential(action) {
+    const result = tail.then(action)
+    tail = result.catch(() => {})
+    return result
+  }
+
+  function status() {
+    return { running: Boolean(record?.ready && running(record)), version }
+  }
+
+  function signal(child, name) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+    try {
+      process.kill(-child.pid, name)
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error
+    }
+  }
+
+  async function terminate() {
+    const current = record
+    if (!current) return
+    current.stopping = true
+    current.ready = false
+    signal(current.child, 'SIGTERM')
+    const timer = setTimeout(() => signal(current.child, 'SIGKILL'), timeouts.stop)
+    try {
+      await current.closed
+    } finally {
+      clearTimeout(timer)
+      if (record === current) record = null
+    }
+  }
+
+  async function checkPorts(state) {
+    try {
+      assertProxyPorts(state.routing, managementPort)
+    } catch {
+      throw problem(422, 'XRAY_INVALID_PORT', '代理端口无效、重复或属于系统保留端口')
+    }
+    const ports = [state.routing.proxyPort]
+    if (state.routing.socksEnabled) ports.push(state.routing.socksPort)
+    const owned = running(record) ? record.ports : []
+    for (const port of ports) {
+      if (owned.includes(port)) continue
+      try {
+        await availablePort(port)
+      } catch {
+        throw problem(409, 'XRAY_PORT_UNAVAILABLE', '回环端口 ' + port + ' 无法绑定')
+      }
+    }
+    return ports
+  }
+
+  async function prepare(state) {
+    const ports = await checkPorts(state)
+    const excluded = new Set([state.routing.proxyPort, state.routing.socksPort, managementPort, 10808, 10819, 3099])
+    let endpoint = null
+    if (state.nodes.length) {
+      let port
+      do {
+        port = await availablePort(0)
+      } while (excluded.has(port))
+      endpoint = { host: loopback, port, secret: randomBytes(32).toString('base64url') }
+      ports.push(port)
+    }
+
+    let config
+    try {
+      config = compileXray(state, { probePort: endpoint?.port, probeSecret: endpoint?.secret, managementPort })
+    } catch (error) {
+      throw problem(422, 'XRAY_INVALID_CONFIG', error.message)
+    }
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const path = await writeCandidate(directory, config)
+    try {
+      await runFile(command, ['run', '-test', '-c', path], {
+        env, cwd: directory, timeout: timeouts.preflight, maxBuffer: 128 * 1024, killSignal: 'SIGKILL',
+      })
+    } catch (error) {
+      await rm(path, { force: true })
+      addLog('Xray 配置校验失败')
+      if (error.code === 'ENOENT' || error.code === 'EACCES') {
+        throw problem(503, 'XRAY_BINARY_UNAVAILABLE', '无法执行随应用安装的 Xray 内核')
+      }
+      throw problem(422, 'XRAY_CONFIG_REJECTED', error.killed ? 'Xray 配置校验超时' : 'Xray 内核拒绝候选配置')
+    }
+    if (version === null) {
+      try {
+        const { stdout } = await runFile(command, ['version'], {
+          env, cwd: directory, timeout: 1500, maxBuffer: 8 * 1024, killSignal: 'SIGKILL',
+        })
+        version = /^Xray (\d+\.\d+\.\d+[a-z\d.-]*)/mi.exec(stdout)?.[1] ?? null
+      } catch { /* The version is ancillary to starting the validated process. */ }
+    }
+    return { path, ports, endpoint }
+  }
+
+  async function activate(prepared) {
+    await terminate()
+    await rename(prepared.path, configPath)
+    await flushDirectory(dirname(configPath))
+    const child = fork(worker, [], {
+      detached: true, cwd: directory, env, execArgv: [],
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    })
+    const current = { child, ports: prepared.ports, endpoint: prepared.endpoint }
+    record = current
+    current.closed = new Promise(resolve => child.once('close', resolve))
+    child.on('message', event => {
+      if (event === 'spawned') current.spawned = true
+      if (event === 'failed' || event === 'stopped') current.failed = true
+    })
+    child.once('error', () => { current.failed = true })
+    child.once('exit', (code, signal) => {
+      if (signal && child.pid) {
+        // A killed worker cannot reap Xray, which may still hold the group.
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch (error) {
+          if (error.code !== 'ESRCH') addLog('独立 Xray 进程组清理失败')
+        }
+      }
+      if (current.ready && !current.stopping) addLog('独立 Xray 进程已退出')
+      current.ready = false
+    })
+    child.send({ binary: command, path: configPath }, error => {
+      if (error) current.failed = true
+    })
+
+    const deadline = Date.now() + timeouts.ready
+    while (Date.now() < deadline && !current.failed && child.exitCode === null && child.signalCode === null) {
+      if (running(current) && (await Promise.all(current.ports.map(canConnect))).every(Boolean)) {
+        await delay(80)
+        if (running(current)) {
+          current.ready = true
+          addLog('独立 Xray 已启动，HTTP 端口 ' + current.ports[0])
+          return
+        }
+      }
+      await delay(40)
+    }
+    await terminate()
+    addLog('独立 Xray 未通过就绪检查')
+    throw problem(502, 'XRAY_START_FAILED', '独立 Xray 未通过回环端口就绪检查')
+  }
+
+  async function switchTo(state) {
+    const prepared = await prepare(state)
+    try {
+      await activate(prepared)
+    } finally {
+      await rm(prepared.path, { force: true })
+    }
+  }
+
+  function start(state) {
+    return sequential(async () => {
+      if (!status().running) await switchTo(state)
+      return status()
+    })
+  }
+
+  function apply(candidate, previous, persist) {
+    return sequential(async () => {
+      const prepared = await prepare(candidate)
+      try {
+        await activate(prepared)
+        await persist(candidate)
+        return status()
+      } catch {
+        addLog('候选配置未提交，正在恢复上一份配置')
+        try {
+          await terminate()
+          await switchTo(previous)
+        } catch {
+          addLog('上一份配置启动失败')
+          throw problem(502, 'XRAY_ROLLBACK_FAILED', '候选配置未提交，上一份配置也未能启动')
+        }
+        throw problem(502, 'XRAY_ROLLED_BACK', '候选配置未提交，已恢复上一份配置')
+      } finally {
+        await rm(prepared.path, { force: true })
+      }
+    })
+  }
+
+  function restart(state) {
+    return sequential(async () => {
+      await switchTo(state)
+      return status()
+    })
+  }
+
+  function stop() {
+    return sequential(async () => {
+      if (status().running) addLog('独立 Xray 已停止')
+      await terminate()
+      return status()
+    })
+  }
+
+  function probeEndpoint() {
+    return status().running && record.endpoint ? { ...record.endpoint } : null
+  }
+
+  return { start, apply, restart, stop, status, probeEndpoint, logs: () => [...log] }
+}

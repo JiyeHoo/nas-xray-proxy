@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+import('../src/main.mjs').then(({ main }) => main()).catch(({ message }) => {
+  console.error(message)
+  process.exitCode = 1
+})

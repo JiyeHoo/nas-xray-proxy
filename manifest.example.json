@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "id": "xray-proxy",
+  "name": "代理节点管理",
+  "summary": "给 DeepSeek Harness 的 GPT 等应用提供独立的 Xray 出口，支持导入订阅、检测连通和切换节点。",
+  "shortDesc": "导入节点，实测 OpenAI 连通性，一键切换与回退。",
+  "icon": "monitor",
+  "category": "other",
+  "categoryLabel": "网络工具",
+  "preferredStorage": "system",
+  "defaultDataSubdir": "Xray-Proxy",
+  "highlights": [
+    "独立 Xray 进程和回环代理端口",
+    "并发实测 OpenAI 连通性，测速时当前出口继续工作",
+    "支持现有 Xray 出站、分享链接与订阅，切换失败自动恢复"
+  ],
+  "firstUseHint": "进入后导入现有节点或订阅，测通后将 DSH 的 OpenAI 专用出站指向默认的 HTTP 回环代理 10820。",
+  "supportedArch": [
+    "arm64",
+    "x64"
+  ],
+  "defaultVersion": "1.0.0",
+  "versions": [
+    {
+      "version": "1.0.0",
+      "strategies": [
+        {
+          "type": "single-binary",
+          "arch": [
+            "arm64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v1.0.0/xray-proxy-v1.0.0-linux-arm64.tar.gz",
+          "sha256": "25666ca2aebb2a91e3e42f4dcca1f1a39e38e07c8e485b5fbfa82bd4c90c87b7"
+        },
+        {
+          "type": "single-binary",
+          "arch": [
+            "x64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v1.0.0/xray-proxy-v1.0.0-linux-x64.tar.gz",
+          "sha256": "393139342d3fe8007a20a7fd8ad3b2ae2b4ad683db92bf94c19bf05b4d5a4ee9"
+        }
+      ]
+    }
+  ],
+  "storage": {
+    "homeDir": "home",
+    "defaultWorkspace": "workspace",
+    "allowCustomNasMount": false,
+    "permissionsNote": "节点和订阅保存在系统盘的应用私有目录。"
+  },
+  "runtime": {
+    "adapter": "process",
+    "wrapper": "generic-process",
+    "defaultPort": 3092,
+    "bindHost": "127.0.0.1",
+    "requiresRestartOnOriginsChange": false,
+    "argsTemplate": [
+      "--host",
+      "{{BIND_HOST}}",
+      "--port",
+      "{{PORT}}",
+      "--home",
+      "{{HOME_DIR}}",
+      "--mount",
+      "{{MOUNT_PATH}}"
+    ],
+    "envTemplate": {
+      "HOME": "{{HOME_DIR}}"
+    },
+    "readiness": {
+      "type": "http",
+      "path": "/healthz",
+      "expectedStatuses": [
+        200
+      ],
+      "timeoutMs": 15000
+    }
+  },
+  "routing": {
+    "defaultSlug": "xray-proxy",
+    "authMode": "relay-gateway-session",
+    "stripPrefix": true,
+    "websocketPaths": []
+  }
+}

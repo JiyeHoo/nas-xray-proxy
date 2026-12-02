@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+dist/
+bin/nas-xray-core
+.playwright-cli/
