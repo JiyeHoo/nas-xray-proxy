@@ -35,8 +35,8 @@
           ],
           "format": "tar.gz",
           "binary": "bin/xray-proxy",
-          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.0-linux-arm64.tar.gz",
-          "sha256": "3335e9e7267551f72fb225124ad4e72a7dae9cac4c1e58c0b1a221679ea48f17"
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.1-linux-arm64.tar.gz",
+          "sha256": "09dd1501e11cd15500a932396c0d871995114f31ee5abc368fdac1301e80bc90"
         },
         {
           "type": "single-binary",
@@ -48,8 +48,8 @@
           ],
           "format": "tar.gz",
           "binary": "bin/xray-proxy",
-          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.0-linux-x64.tar.gz",
-          "sha256": "335df9ea807684503e36f9794cb1f633828522d9e95e9f8034921211782964a5"
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.1-linux-x64.tar.gz",
+          "sha256": "cef9ea6bf823980391f3377d68b4c795781ef3b5008c4d10a091acaf6df1fe0c"
         }
       ]
     },
