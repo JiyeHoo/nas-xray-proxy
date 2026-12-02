@@ -8,8 +8,8 @@
 
 1. 在「应用商店」刷新目录并安装「Xray 代理控制台」，用现有 OpenClaw 网关令牌打开应用。之前安装过「代理节点管理」的设备可直接升级。
 2. 在「订阅与导入」导入 Xray 出站配置、分享链接或 HTTPS 订阅。
-3. 在「代理节点」选择 Cloudflare、GitHub 或 OpenAI 检测连通性，选中可用节点。
-4. 用顶栏开启代理并选择模式，将同一容器内需要代理的程序指向总览中的入口。
+3. 确认顶栏的代理服务已开启，在「代理节点」测速并选用一条线路作为默认主出口。只用「全部直连」时，可跳过选节点。
+4. 选好分流模式后，在总览点「测试当前入口」，再将同一容器内需要代理的程序指向页面显示的入口。
 
 应用商店和离线导入使用同一套发行包与 SHA-256。离线导入前，应用中心要先同步含对应版本的商店目录。 [应用商店](https://github.com/JiyeHoo/nas-app-store/tree/main/apps/xray-proxy) · [发行包](https://github.com/JiyeHoo/nas-xray-proxy/releases)
 
@@ -28,7 +28,7 @@
 
 在「分流与策略」可为 OpenAI、Anthropic 和 Gemini 选择独立的出口，策略在「绕过中国大陆」和「按域名分流」模式下生效。分流模拟用内置 Geo 规则推演，遇到依赖运行时 DNS 的规则会显示提示。模拟只解析输入的主机名。 [Xray 路由规则](https://xtls.github.io/en/config/routing.html)
 
-测速最多并发 5 路。节点测速直接验证候选节点，「实测当前入口」按当前分流策略执行。Cloudflare 结果可显示地区和掩码 IP，OpenAI 的匿名 `401` 用于确认接口可达。 [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/)
+两种测试均由运行应用的 NAS 容器发起。「节点测速」经每个候选节点访问所选站点，可在选主出口前执行，最多并发 5 路。「测试当前入口」经当前 HTTP 代理入口发起请求，按已保存的分流规则出站。Cloudflare 结果可显示地区和掩码 IP，OpenAI 的匿名 `401` 用于确认接口可达。 [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/)
 
 总览在页面可见时读取随包 Xray 的流量统计，累计流量以当前内核进程为准。订阅可设置定时更新，在服务商提供配额时显示用量和到期日。自动故障转移默认关闭，可在「守护与日志」开启，按所选目标检查主节点并切换至可用的最快候选节点。 [Xray StatsService](https://xtls.github.io/en/config/api.html)
 
@@ -39,9 +39,9 @@
 下载并校验对应架构的发行包，解压到私有目录，再从同一主机打开管理页。经域名反向代理访问管理页时，可使用 `--trusted-host nas.example.com` 配置准确域名，并保留浏览器发出的 Host 和 Origin。管理与代理入口均绑定本机回环。
 
 ```sh
-sha256sum -c xray-proxy-v2.0.1-linux-arm64.tar.gz.sha256
+sha256sum -c xray-proxy-v2.0.2-linux-arm64.tar.gz.sha256
 mkdir -m 700 xray-proxy-app
-tar -xzf xray-proxy-v2.0.1-linux-arm64.tar.gz -C xray-proxy-app
+tar -xzf xray-proxy-v2.0.2-linux-arm64.tar.gz -C xray-proxy-app
 ./xray-proxy-app/bin/xray-proxy --home "$HOME/.nas-xray-proxy" --port 3092
 ```
 

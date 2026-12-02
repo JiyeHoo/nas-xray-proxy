@@ -427,6 +427,7 @@ code { overflow-wrap: anywhere; }
 .card, .kpi, .node-card, .sub-card { min-width: 0; }
 .card > :is(h2,p) + .form { margin-top: 12px; }
 .kpi.ai { border-color: color-mix(in srgb, var(--purple) 60%, var(--border-subtle)); }
+.kpi.main-pending { border-color: color-mix(in srgb, var(--warn) 60%, var(--border-subtle)); }
 .kpi-top, .kpi-main, .status-title { min-width: 0; overflow-wrap: anywhere; }
 .kpi-top { gap: 7px; flex-wrap: wrap; }
 .kpi .btn-group { margin-top: 3px; }
@@ -451,6 +452,7 @@ code { overflow-wrap: anywhere; }
 .node-search { flex: 1 1 140px; width: auto; max-width: 245px; }
 .filter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .filter-row { width: 100%; }
+.probe-guide { width: 100%; display: grid; gap: 3px; padding-top: 8px; border-top: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 12px; }
 .filter-actions .btn[aria-pressed="true"] { background: var(--brand-soft); color: var(--brand-text); }
 .node-card { cursor: auto; }
 .node-card.ai-pinned.selected { border-color: var(--brand); box-shadow: 0 0 0 3px var(--purple-bg), var(--shadow-card); }

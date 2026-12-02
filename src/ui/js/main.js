@@ -551,7 +551,7 @@ document.addEventListener('click',event=>{
     void copyText(kind==='logs'?filteredLogs(state):connectCommand(state.status,kind),labels[kind])
     return
   }
-  if (action==='go-routing' || action==='go-subscriptions') { navigate(action.slice(3)); return }
+  if (action==='go-nodes' || action==='go-routing' || action==='go-subscriptions') { navigate(action.slice(3)); return }
   if (action==='filter-nodes' || action==='reset-nodes') {
     state.nodeStatus=action==='filter-nodes'?id:'all'
     if (action==='reset-nodes') state.nodeQuery=''
