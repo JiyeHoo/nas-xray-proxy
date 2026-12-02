@@ -46,6 +46,7 @@ test('adds AI and guard defaults to a v1.1 state without rewriting its effective
   const state = store().initial
   assert.deepEqual(state.routing, { ...legacyRouting, aiPolicyEnabled: false, aiNodeId: null, aiGroups: ['openai', 'anthropic', 'gemini'] })
   assert.deepEqual(state.guard, defaultGuard)
+  assert.equal(state.proxyEnabled, true)
 })
 
 test('v2 AI settings survive a v1.1 save of an unrelated change but yield to actual routing edits', async t => {

@@ -9,11 +9,13 @@
 1. 在「应用商店」刷新目录并安装「Xray 代理控制台」，用现有 OpenClaw 网关令牌打开应用。之前安装过「代理节点管理」的设备可直接升级。
 2. 在「订阅与导入」导入 Xray 出站配置、分享链接或 HTTPS 订阅。
 3. 在「代理节点」选择 Cloudflare、GitHub 或 OpenAI 检测连通性，选中可用节点。
-4. 用顶栏选择代理模式，将同一容器内需要代理的程序指向总览中的入口。
+4. 用顶栏开启代理并选择模式，将同一容器内需要代理的程序指向总览中的入口。
 
 应用商店和离线导入使用同一套发行包与 SHA-256。离线导入前，应用中心要先同步含对应版本的商店目录。 [应用商店](https://github.com/JiyeHoo/nas-app-store/tree/main/apps/xray-proxy) · [发行包](https://github.com/JiyeHoo/nas-xray-proxy/releases)
 
 ## 代理模式
+
+顶栏的代理开关会启动或停止本应用的 Xray 内核。关闭会断开使用本应用 HTTP 或 SOCKS5 入口的连接，管理页仍可用。重新开启时使用已保存的节点、分流模式和端口。关机或重启应用后也会沿用开关状态。
 
 | 模式 | 发到该代理入口的请求如何走 |
 | --- | --- |
@@ -37,9 +39,9 @@
 下载并校验对应架构的发行包，解压到私有目录，再从同一主机打开管理页。经域名反向代理访问管理页时，可使用 `--trusted-host nas.example.com` 配置准确域名，并保留浏览器发出的 Host 和 Origin。管理与代理入口均绑定本机回环。
 
 ```sh
-sha256sum -c xray-proxy-v2.0.0-linux-arm64.tar.gz.sha256
+sha256sum -c xray-proxy-v2.0.1-linux-arm64.tar.gz.sha256
 mkdir -m 700 xray-proxy-app
-tar -xzf xray-proxy-v2.0.0-linux-arm64.tar.gz -C xray-proxy-app
+tar -xzf xray-proxy-v2.0.1-linux-arm64.tar.gz -C xray-proxy-app
 ./xray-proxy-app/bin/xray-proxy --home "$HOME/.nas-xray-proxy" --port 3092
 ```
 
@@ -53,7 +55,7 @@ DSH 可以作为普通接入方。若部署里已经用 `10819` 只转发 OpenAI
 
 ## 数据与构建
 
-节点和订阅存放在应用的系统盘私有目录，页面列表和日志只返回脱敏信息。当前支持 Shadowsocks、VLESS、VMess、Trojan，以及常见 Base64 和 Clash/Mihomo 订阅格式。切换节点或分流模式会重启本应用的内核，启用失败时恢复之前的配置。
+节点和订阅存放在应用的系统盘私有目录，页面列表和日志只返回脱敏信息。当前支持 Shadowsocks、VLESS、VMess、Trojan，以及常见 Base64 和 Clash/Mihomo 订阅格式。正在运行时，切换节点或分流模式会重启本应用的内核，启用失败时恢复之前的配置。回退到 v2.0.0 后，应用会按该版本的逻辑在启动时开启代理。
 
 随包提供 Xray-core v26.11.9 及同一官方发布包内的 GeoIP、GeoSite 数据。二进制以 `nas-xray-core` 运行，便于与容器内其他 Xray 实例区分。包内包含相应许可及源码位置。 [上游发行](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) · [规则来源与许可](licenses/xray-rules-dat/)
 

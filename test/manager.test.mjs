@@ -6,9 +6,11 @@ import { createServer as createHttpServer, request } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { createStore } from '../src/store.mjs'
 import { createXrayManager } from '../src/xray/manager.mjs'
 
 const host = '127.0.0.1'
@@ -195,4 +197,98 @@ test('reads real business bytes through the pinned StatsService listener', {
   assert.equal(manager.trafficStatus().statsSupported, true)
   await manager.stop()
   assert.equal((await manager.traffic()).running, false)
+})
+
+test('CLI restart keeps proxy listeners closed after disable, including when the old port is occupied', {
+  skip: !process.env.XRAY_TEST_BINARY, timeout: 20_000,
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'nas-xray-toggle-'))
+  const ports = new Set()
+  while (ports.size < 3) ports.add(await unusedPort())
+  const [managementPort, proxyPort, socksPort] = ports
+  const options = { managementPort, proxyPort }
+  const store = createStore(home, options)
+  store.save({ ...store.initial, routing: { ...store.initial.routing, mode: 'direct', socksEnabled: true, socksPort } })
+  const origin = 'http://' + host + ':' + managementPort
+  const entrypoint = fileURLToPath(new URL('../bin/xray-proxy', import.meta.url))
+  const blocker = createServer(socket => socket.end())
+  let child
+  let closed
+
+  async function stopApp() {
+    if (!child) return
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+    const force = setTimeout(() => child?.kill('SIGKILL'), 3_500).unref()
+    try { await closed } finally { clearTimeout(force); child = null }
+  }
+  async function closeBlocker() {
+    if (blocker.listening) await new Promise(resolve => blocker.close(resolve))
+  }
+  t.after(async () => {
+    await stopApp()
+    await closeBlocker()
+    await rm(home, { recursive: true, force: true })
+  })
+
+  async function startApp() {
+    child = spawn(process.execPath, [entrypoint, '--home', home, '--port', String(managementPort),
+      '--xray', process.env.XRAY_TEST_BINARY], { stdio: ['ignore', 'ignore', 'pipe'] })
+    closed = once(child, 'close')
+    let errors = ''
+    child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('Fixture startup failed: ' + errors)
+      try {
+        const response = await fetch(origin + '/healthz', { signal: AbortSignal.timeout(200) })
+        if (response.ok) return response.json()
+      } catch {}
+      await delay(40)
+    }
+    throw new Error('Fixture management server did not start: ' + errors)
+  }
+  async function api(path, enabled) {
+    const response = await fetch(origin + '/api/v1/' + path, {
+      signal: AbortSignal.timeout(8_000),
+      ...(enabled === undefined ? {} : {
+        method: 'PATCH', headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      }),
+    })
+    return [response.status, await response.json()]
+  }
+
+  assert.equal((await startApp()).xrayRunning, true)
+  assert.equal((await api('status'))[1].proxyEnabled, true)
+  for (const port of [proxyPort, socksPort]) assert.equal(await connect(port), true)
+  const [disabledCode, disabled] = await api('proxy', false)
+  assert.equal(disabledCode, 200)
+  assert.equal(disabled.proxyEnabled, false)
+  assert.equal(disabled.running, false)
+  assert.equal(disabled.routing.socksEnabled, true)
+  for (const port of [proxyPort, socksPort]) assert.equal(await connect(port), false)
+  assert.equal((await fetch(origin + '/')).status, 200)
+  await stopApp()
+
+  // The manager can still boot and serve its UI with the configured proxy port
+  // owned by an unrelated listener. An attempted enable must not touch it.
+  blocker.listen(proxyPort, host)
+  await once(blocker, 'listening')
+  assert.equal((await startApp()).xrayRunning, false)
+  const [, rebooted] = await api('status')
+  assert.equal(rebooted.proxyEnabled, false)
+  assert.equal(rebooted.routing.mode, 'direct')
+  assert.equal(await connect(socksPort), false)
+  const [failedCode, failure] = await api('proxy', true)
+  assert.equal(failedCode, 409)
+  assert.equal(failure.error.code, 'XRAY_PORT_UNAVAILABLE')
+  assert.equal((await api('status'))[1].proxyEnabled, false)
+  assert.equal(createStore(home, options).initial.proxyEnabled, false)
+  assert.equal(await connect(proxyPort), true)
+  assert.equal(await connect(socksPort), false)
+  await closeBlocker()
+  const [enabledCode, enabled] = await api('proxy', true)
+  assert.equal(enabledCode, 200)
+  assert.equal(enabled.proxyEnabled, true)
+  assert.equal(enabled.running, true)
+  for (const port of [proxyPort, socksPort]) assert.equal(await connect(port), true)
 })

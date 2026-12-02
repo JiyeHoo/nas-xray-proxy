@@ -2,7 +2,7 @@ import {request, nodePath, subPath} from './api.js'
 import {
   brandView, button, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
   empty, escape, filteredLogs, guardSummary, guardView, importView, manualView, modeView, navView,
-  nodeFields, nodesView, overviewTraffic, overviewView, routingModes, routingView, sidebarTraffic,
+  nodeFields, nodesView, overviewTraffic, overviewView, proxyIsEnabled, proxyIsOnline, routingModes, routingView, sidebarTraffic,
   subForm, subscriptionsView, supportsAi, topTools, views,
 } from './views.js'
 
@@ -120,7 +120,7 @@ function render() {
       ? `<section class="card">${empty('activity','暂时无法读取代理状态',state.error,button('重新读取','retry',{kind:'brand'}))}</section>`
       : '<section class="card empty"><p class="busy" role="status">正在读取代理状态…</p></section>'
   } else view.innerHTML = renderers[state.page](state)
-  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic)
+  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic,state.status)
   restoreFocus(focus)
   syncBusyControls()
 }
@@ -139,8 +139,7 @@ async function loadData() {
   const [status,list,subs,configuration] = await Promise.all([
     request('status'),request('nodes'),request('subscriptions'),request('routing'),
   ])
-  state.status = status
-  state.guard = status.guard ?? state.guard
+  applyStatus(status)
   state.nodes = list.nodes
   state.subscriptions = subs.subscriptions
   state.routing = configuration.routing
@@ -149,6 +148,12 @@ async function loadData() {
     const preset = state.routing.mode === 'domains' && ['openai','github'].find(id=>state.routing.groups?.includes(id))
     state.probeTarget=[preset,'cloudflare',state.probeTargets[0].id].find(id=>state.probeTargets.some(item=>item.id===id))
   }
+}
+
+function applyStatus(status) {
+  state.status = status
+  state.guard = status.guard ?? state.guard
+  if (!proxyIsOnline(status)) state.traffic = null
 }
 
 function trafficData(data) {
@@ -161,12 +166,16 @@ function trafficData(data) {
   }
 }
 async function refreshTraffic() {
-  if (document.hidden || trafficPending || !state.status) return
+  if (document.hidden || trafficPending || !proxyIsOnline(state.status)) return
   trafficPending = true
-  try { state.traffic = trafficData(await request('traffic')) }
-  catch { state.traffic = null }
+  const snapshot = state.status
+  let traffic = null
+  try { traffic = trafficData(await request('traffic')) }
+  catch { /* Leave the fallback in place when sampling is unavailable. */ }
   finally { trafficPending = false }
-  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic)
+  if (state.status !== snapshot) return
+  state.traffic = traffic
+  byId('sidebar-traffic').innerHTML = sidebarTraffic(state.traffic,state.status)
   const card = byId('overview-traffic')
   if (card) card.innerHTML = overviewTraffic(state.traffic,state.status)
 }
@@ -537,6 +546,7 @@ document.addEventListener('click',event=>{
   }
   if (action.startsWith('copy-')) {
     const kind=action.slice(5)
+    if (kind !== 'logs' && !proxyIsOnline(state.status)) return
     const labels={http:' HTTP 代理地址',socks:' SOCKS5 代理地址',env:'环境变量',curl:' curl 命令',logs:'日志'}
     void copyText(kind==='logs'?filteredLogs(state):connectCommand(state.status,kind),labels[kind])
     return
@@ -555,6 +565,21 @@ document.addEventListener('click',event=>{
   switch (action) {
     case 'retry': void initialize(); break
     case 'close-dialog': dialog.close(); break
+    case 'toggle-proxy': {
+      const enabled = !proxyIsEnabled(state.status)
+      void perform(()=>patch('proxy',{enabled}),{
+        reload:false,
+        progress:enabled ? '正在开启代理…' : '正在关闭代理…',
+        success:result=>!enabled ? '代理已关闭，节点和分流设置已保留。'
+          : proxyIsOnline(result) ? '代理已开启。' : '代理已开启，内核暂不可用。',
+        finish:result=>{
+          applyStatus(result)
+          state.routing = result.routing ?? state.routing
+          void refreshTraffic()
+        },
+      })
+      break
+    }
     case 'set-mode':
       if (id!==state.routing.mode) perform(()=>post('routing/mode',{mode:id,target:target.id}),{
         progress:'正在应用出站模式…',success:'出站模式已切换为「'+routingModes[id][1]+'」。',
@@ -577,9 +602,10 @@ document.addEventListener('click',event=>{
     case 'probe-active':
     case 'probe-node':
     case 'probe-all':
-      if (action!=='probe-node' || node) void onProbe(action,id,target)
+      if (proxyIsOnline(state.status) && (action!=='probe-node' || node)) void onProbe(action,id,target)
       break
     case 'pick-fastest':
+      if (!proxyIsOnline(state.status)) break
       perform(()=>post('nodes/activate-fastest',{target:target.id,probeFirst:true}),{
         progress:`正在选择到 ${target.label} 最快的可用节点…`,success:'已选择最快可用节点。',finish:()=>{state.ruleResult=null},
       })
@@ -612,10 +638,11 @@ document.addEventListener('click',event=>{
         })
       break
     case 'rollback':
-      confirm('回退上一个节点',`即将切回「${state.status.previousNodeName || '上一节点'}」。通过此入口的连接可能短暂断开。`,
+      confirm('回退上一个节点',`即将切回「${state.status.previousNodeName || '上一节点'}」。${proxyIsOnline(state.status) ? '通过此入口的连接可能短暂断开。' : '代理恢复运行时会使用选定节点。'}`,
         ()=>post('nodes/rollback'),{submit:'切回',progress:'正在回退节点…',success:'已切回上一节点。',finish:()=>{state.ruleResult=null}})
       break
     case 'restart':
+      if (!proxyIsEnabled(state.status)) break
       confirm('重启独立 Xray 内核','通过此入口的连接会短暂中断。',()=>post('xray/restart'),{
         submit:'重启内核',progress:'正在重启内核…',success:'独立内核已重启。',
       })

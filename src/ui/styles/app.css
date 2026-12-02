@@ -400,6 +400,24 @@ code { overflow-wrap: anywhere; }
 .section-head h2 + p { margin-top: 3px; }
 .section-head { margin-bottom: 11px; }
 .top-tools, .status-title, .pill-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.proxy-power {
+  min-height: 38px; padding: 5px 9px 5px 11px; display: inline-flex; align-items: center; gap: 9px;
+  border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-subtle);
+  color: var(--text-primary); cursor: pointer; white-space: nowrap;
+}
+.proxy-power[aria-checked="true"] { background: var(--ok-bg); border-color: var(--ok); color: var(--ok-text); }
+.proxy-power.waiting { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-text); }
+.proxy-power-text { display: grid; text-align: left; line-height: 1.2; font-size: 12px; }
+.proxy-power-detail { font-size: 10px; margin-top: 2px; }
+.proxy-power-track { width: 34px; height: 20px; flex: none; position: relative; border-radius: var(--r-full); background: var(--border-strong); }
+.proxy-power-track::after { content: ''; position: absolute; width: 14px; height: 14px; left: 3px; top: 3px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0003; transition: transform .18s ease; }
+.proxy-power[aria-checked="true"] .proxy-power-track { background: #087753; }
+.proxy-power.waiting .proxy-power-track { background: #956415; }
+.proxy-power[aria-checked="true"] .proxy-power-track::after { transform: translateX(14px); }
+.power-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; padding: 9px 13px; border-radius: 10px; border: 1px solid var(--border-subtle); background: var(--bg-subtle); color: var(--text-secondary); }
+.power-banner strong { color: var(--text-primary); }
+.power-banner.warning { background: var(--warn-bg); color: var(--warn-text); }
+.power-banner.warning strong { color: var(--warn-text); }
 .mobile-brand { display: none; }
 .topbar-title { min-width: 0; }
 .btn.icon > svg { width: 16px; height: 16px; }
@@ -524,6 +542,8 @@ dialog::backdrop { background: #04070dc7; }
   .mode-switch { display: flex; order: 3; width: 100%; }
   .mode-btn { flex: 1; min-height: 44px; padding-inline: 3px; }
   .top-tools .btn.icon, .top-tools .top-copy { min-width: 44px; min-height: 44px; }
+  .proxy-power { min-height: 44px; }
+  .top-tools .top-copy, .top-tools .top-restart { display: none; }
   .content { padding: 12px 12px 20px; }
   .hero-kpis, .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .mode-cards { grid-template-columns: repeat(2,minmax(0,1fr)); }

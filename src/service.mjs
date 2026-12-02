@@ -69,6 +69,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   let pending = Promise.resolve()
   let outstanding = false
   let closing = false
+  let changingProxy = false
   const activeProbes = new Map()
   const results = new Map()
   const refreshes = new Map()
@@ -77,7 +78,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   let checkContext
   const guardMetrics = { lastCheckedAt: null, consecutiveFailures: 0, switchCount: 0, lastReason: null, lastSwitchReason: null }
   const scheduler = createGuardScheduler({
-    getGuardSettings: () => state.guard ?? defaultGuard,
+    getGuardSettings: () => proxyEnabled() && !changingProxy ? state.guard ?? defaultGuard : defaultGuard,
     checkGuard,
     getSubscriptions: () => state.subscriptions,
     refreshSubscription: id => refreshSubscription(id, { automatic: true }),
@@ -94,6 +95,13 @@ export function createService({ store, manager, managementPort, loadSubscription
     pending = next.catch(() => {})
     return next
   }
+  function proxyEnabled() {
+    return state.proxyEnabled !== false
+  }
+  function requireProxyEnabled() {
+    if (!proxyEnabled()) throw new AppError(409, 'PROXY_DISABLED', '请先开启代理服务。')
+    if (changingProxy) throw new AppError(409, 'PROXY_TRANSITION', '代理服务正在切换，请稍后重试。')
+  }
   async function commit(candidate, description) {
     if (candidate.nodes.length > maxNodes) throw invalid('最多可同时保留 60 个节点，请先删除不使用的节点。')
     const previous = state
@@ -103,8 +111,11 @@ export function createService({ store, manager, managementPort, loadSubscription
     })
     const affectsProxy = proxyShape(previous) !== proxyShape(candidate)
     try {
-      if (affectsProxy) await manager.apply(candidate, previous, store.save)
-      else store.save(candidate)
+      if (affectsProxy && proxyEnabled()) await manager.apply(candidate, previous, store.save)
+      else {
+        if (affectsProxy) await manager.validate(candidate)
+        await store.save(candidate)
+      }
     } catch (error) {
       record('应用变更失败，请查看内核运行状态')
       throw error
@@ -143,7 +154,8 @@ export function createService({ store, manager, managementPort, loadSubscription
     const { activeNodeId, previousNodeId, routing } = state
     const ai = routing.aiPolicyEnabled && state.nodes.find(node => node.id === routing.aiNodeId)
     const cloudflare = ai && results.get(ai.id)?.cloudflare
-    return { running, version, uptimeSec, statsSupported, activeNodeId, previousNodeId, routing, probeTargets: listedProbeTargets,
+    return { running, proxyEnabled: proxyEnabled(), version, uptimeSec, statsSupported, activeNodeId, previousNodeId, routing,
+      probeTargets: listedProbeTargets,
       activeProbe: activeProbes.get('openai') ?? null, activeProbes: Object.fromEntries(activeProbes),
       aiNode: ai ? { id: ai.id, name: ai.name, protocol: ai.outbound.protocol, region: cloudflare?.region ?? null } : null,
       aiNodeName: state.nodes.find(node => node.id === routing.aiNodeId)?.name ?? null,
@@ -152,6 +164,57 @@ export function createService({ store, manager, managementPort, loadSubscription
       previousNodeName: state.nodes.find(node => node.id === previousNodeId)?.name ?? null,
       proxyAddress: 'http://127.0.0.1:' + routing.proxyPort,
       socksAddress: routing.socksEnabled ? 'socks5://127.0.0.1:' + routing.socksPort : null }
+  }
+  function setProxyEnabled(body) {
+    if (!isObject(body) || typeof body.enabled !== 'boolean' || Object.keys(body).some(key => key !== 'enabled')) {
+      throw invalid('请选择开启或关闭代理服务。')
+    }
+    return serialize(async () => {
+      const enabled = body.enabled
+      const changed = proxyEnabled() !== enabled
+      const wasRunning = manager.status().running
+      if (!changed && wasRunning === enabled) return status()
+
+      changingProxy = true
+      activeProbes.clear()
+      checkContext = undefined
+      guardMetrics.consecutiveFailures = 0
+      guardMetrics.lastReason = null
+      scheduler.reschedule()
+      const candidate = { ...state, proxyEnabled: enabled }
+      const restore = async () => {
+        if (wasRunning) await manager.start(state)
+        else await manager.stop()
+        if (manager.status().running !== wasRunning) throw new Error('Proxy state did not recover')
+      }
+      try {
+        try {
+          if (enabled) await manager.start(candidate)
+          else await manager.stop()
+          if (manager.status().running !== enabled) throw new AppError(502, 'PROXY_TRANSITION_FAILED', '代理未达到请求的运行状态。')
+        } catch (error) {
+          await restore().catch(() => { record('代理启停失败后未能恢复先前运行状态') })
+          throw error
+        }
+        if (changed) {
+          try { await store.save(candidate) }
+          catch {
+            try { await restore() }
+            catch {
+              record('代理开关未保存，恢复先前运行状态失败')
+              throw new AppError(502, 'PROXY_STATE_RESTORE_FAILED', '代理开关未保存，先前运行状态也未恢复。')
+            }
+            throw new AppError(502, 'PROXY_STATE_NOT_SAVED', '代理开关未保存，已恢复先前运行状态。')
+          }
+        }
+        state = candidate
+        record(enabled ? '已开启代理服务' : '已关闭代理服务')
+      } finally {
+        changingProxy = false
+        scheduler.reschedule()
+      }
+      return status()
+    })
   }
   function nodes() {
     return state.nodes.map(node => {
@@ -224,15 +287,18 @@ export function createService({ store, manager, managementPort, loadSubscription
     })
   }
   function probeOperation(action) {
+    requireProxyEnabled()
     if (outstanding) throw conflict('已有一次连通性检测正在运行。')
     outstanding = true
     return Promise.resolve().then(action).finally(() => { outstanding = false })
   }
   async function measure(selected, target) {
+    requireProxyEnabled()
     if (!selected.length) return []
     const endpoint = manager.probeEndpoint()
     if (!endpoint) throw new AppError(503, 'PROBE_UNAVAILABLE', '内核未就绪，无法检测节点。')
     const detected = await probeCandidates(selected, endpoint, { target })
+    requireProxyEnabled()
     const latest = manager.probeEndpoint()
     if (latest?.port !== endpoint.port || latest.secret !== endpoint.secret) {
       throw conflict('测速期间内核已重载，请重新检测节点。')
@@ -305,6 +371,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       const started = state
       const { mode, proxyPort } = started.routing
       const decision = await evaluate(started, target.host)
+      requireProxyEnabled()
       if (state !== started) throw conflict('分流配置已变化，请重新检测。')
       const aiRoute = decision.action === 'ai-proxy'
       if (!aiRoute && mode !== 'direct' && !started.activeNodeId) throw conflict('请先选择一个代理节点。')
@@ -313,6 +380,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       }
       if (!manager.status().running) throw new AppError(503, 'PROXY_UNAVAILABLE', '独立代理尚未就绪。')
       const checked = snapshotProbe(await probeCurrent(proxyPort, { target: target.id }))
+      requireProxyEnabled()
       const route = aiRoute ? 'ai-node' : mode === 'direct' ? 'direct' : mode === 'bypass-cn' ? 'routing-policy' : 'selected-node'
       const result = { ...checked, route }
       if (state === started) activeProbes.set(target.id, result)
@@ -433,7 +501,8 @@ export function createService({ store, manager, managementPort, loadSubscription
     const { mode } = body
     if (!['all', 'bypass-cn', 'domains', 'direct'].includes(mode)) throw invalid('请选择有效的代理模式。')
     const { id: target } = resolveProbeTarget(body.target ?? 'cloudflare')
-    if (mode !== 'direct' && mode !== state.routing.mode && !state.activeNodeId && !fastest(target) && state.nodes.length) {
+    if (proxyEnabled() && !changingProxy && mode !== 'direct' && mode !== state.routing.mode && !state.activeNodeId &&
+        !fastest(target) && state.nodes.length) {
       await probe({ target })
     }
     return serialize(async () => {
@@ -442,9 +511,9 @@ export function createService({ store, manager, managementPort, loadSubscription
       let { activeNodeId } = state
       if (mode !== 'direct' && !activeNodeId) {
         activeNodeId = fastest(target)?.id
-        if (!activeNodeId) throw conflict('请先导入节点并测速，或手动选择一个节点。')
+        if (!activeNodeId && proxyEnabled()) throw conflict('请先导入节点并测速，或手动选择一个节点。')
       }
-      await commit({ ...state, routing, activeNodeId }, '已切换代理模式')
+      await commit({ ...state, routing, activeNodeId: activeNodeId ?? null }, '已切换代理模式')
       return status()
     })
   }
@@ -458,7 +527,8 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
   function guard() {
     return { ...(state.guard ?? defaultGuard), ...guardMetrics,
-      lastCheckAt: guardMetrics.lastCheckedAt, failoversCount: guardMetrics.switchCount }
+      lastCheckAt: guardMetrics.lastCheckedAt, failoversCount: guardMetrics.switchCount,
+      paused: !proxyEnabled() && Boolean(state.guard?.enabled) }
   }
   function patchGuard(body) {
     return serialize(async () => {
@@ -477,7 +547,8 @@ export function createService({ store, manager, managementPort, loadSubscription
     const started = state
     const settings = started.guard ?? defaultGuard
     const current = started.nodes.find(node => node.id === started.activeNodeId)
-    if (!settings.enabled || started.routing.mode === 'direct' || !current || !manager.status().running || outstanding) return
+    if (!proxyEnabled() || changingProxy || !settings.enabled || started.routing.mode === 'direct' || !current ||
+        !manager.status().running || outstanding) return
     const context = JSON.stringify([current.id, current.outbound, started.routing.mode, settings])
     if (checkContext !== context) {
       checkContext = context
@@ -518,14 +589,19 @@ export function createService({ store, manager, managementPort, loadSubscription
     })
   }
   function checkGuard() {
-    if (!guardTask) guardTask = runGuard().catch(() => {
-      guardMetrics.lastReason = '本轮巡检未完成'
-      record('自动故障转移巡检未完成')
-    }).finally(() => { guardTask = undefined })
+    if (!guardTask) {
+      const started = state
+      guardTask = runGuard().catch(() => {
+        if (state !== started || !proxyEnabled() || changingProxy) return
+        guardMetrics.lastReason = '本轮巡检未完成'
+        record('自动故障转移巡检未完成')
+      }).finally(() => { guardTask = undefined })
+    }
     return guardTask
   }
   function restart() {
     return serialize(async () => {
+      requireProxyEnabled()
       await manager.restart(state)
       activeProbes.clear()
       record('已重启独立 Xray')
@@ -533,7 +609,7 @@ export function createService({ store, manager, managementPort, loadSubscription
     })
   }
 
-  return { status, nodes, importNodes, edit, remove, activate: id => serialize(() => select(id)), rollback,
+  return { status, setProxyEnabled, nodes, importNodes, edit, remove, activate: id => serialize(() => select(id)), rollback,
     probe, activateFastest, pruneDead, testActive, subscriptions, addSubscription, refreshSubscription, patchSubscription, removeSubscription,
     routing: () => state.routing, updateRouting, switchMode, testRoute, traffic, guard, patchGuard, checkGuard,
     startGuard: () => scheduler.start(), restart,

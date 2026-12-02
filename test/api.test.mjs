@@ -14,19 +14,41 @@ const pass = 'synthetic-password-not-for-output'
 const subscription = 'https://example.com/feed?token=synthetic-subscription-secret'
 const sample = (name, address) => ({ protocol: 'shadowsocks', name, address, port: 443, method: 'aes-256-gcm', password: pass })
 
-async function setup(t) {
+async function setup(t, { beforeStop = () => {} } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'proxy-api-'))
-  const store = createStore(directory, { managementPort: 3092 })
+  const disk = createStore(directory, { managementPort: 3092 })
+  let shouldFailSave = false
+  const store = {
+    initial: disk.initial,
+    save(state) {
+      if (shouldFailSave) throw new Error(pass)
+      disk.save(state)
+    },
+  }
   let candidateCount = 0
   let restartCount = 0
+  let stopCount = 0
+  let running = true
+  const startedStates = []
   let shouldFail = false
   let probeGeneration = 0
   let clock = Date.now()
   let remote = parseManual(sample('测试订阅节点', 'proxy1.example.com'))
   let probeResult = (node, target) => ({ nodeId: node.id, status: 'ok', statusCode: target === 'openai' ? 401 : 200, latencyMs: 20 })
   const manager = {
-    status: () => ({ running: true, version: '26.11.9' }),
-    probeEndpoint: () => ({ host: '127.0.0.1', port: 32123, secret: pass + probeGeneration }),
+    status: () => ({ running, version: '26.11.9' }),
+    probeEndpoint: () => running ? { host: '127.0.0.1', port: 32123, secret: pass + probeGeneration } : null,
+    async start(candidate) {
+      startedStates.push(candidate)
+      if (shouldFail) throw Object.assign(new Error(pass), { status: 502, code: 'XRAY_START_FAILED' })
+      running = true
+    },
+    async stop() {
+      stopCount++
+      await beforeStop()
+      running = false
+    },
+    async validate() {},
     async restart() { restartCount++ },
     async apply(candidate, previous, persist) {
       candidateCount++
@@ -60,7 +82,9 @@ async function setup(t) {
   }
   return { api, base, directory, service, advance: ms => { clock += ms }, setRemote: value => { remote = value },
     setProbeResult: fn => { probeResult = fn }, reloadProbes: () => { probeGeneration++ },
-    fail: value => { shouldFail = value }, applies: () => candidateCount, restarts: () => restartCount }
+    fail: value => { shouldFail = value }, failSave: value => { shouldFailSave = value },
+    applies: () => candidateCount, restarts: () => restartCount,
+    stops: () => stopCount, startedStates }
 }
 
 test('mount, health, imports, edits, real-exit test, activation, rollback and restart', async t => {
@@ -318,4 +342,109 @@ test('subscriptions publish quota and scheduling metadata and keep explicitly re
   assert.doesNotMatch(JSON.stringify(result), /synthetic-subscription-secret|example\.com/)
   assert.equal((await api('subscriptions/' + id, 'DELETE', { removeNodes: false }))[0], 200)
   assert.equal((await api('nodes'))[1].nodes[0].subscriptionId, null)
+})
+
+test('disabling the proxy preserves configuration and queues edits without starting Xray', { timeout: 8_000 }, async t => {
+  const stopEntered = Promise.withResolvers()
+  const allowStop = Promise.withResolvers()
+  const { api, base, directory, service, applies, stops, restarts, startedStates, setProbeResult } = await setup(t, {
+    beforeStop: () => { stopEntered.resolve(); return allowStop.promise },
+  })
+  t.after(allowStop.resolve)
+  assert.equal((await api('status'))[1].proxyEnabled, true)
+  assert.equal((await api('proxy', 'PATCH', { enabled: 'false' }))[0], 400)
+  for (const name of ['旧主节点', '现主节点', 'AI 节点']) {
+    assert.equal((await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'unused.example.com') }))[0], 200)
+  }
+  const [, { nodes: [previous, active, ai] }] = await api('nodes')
+  await api('nodes/' + previous.id + '/activate', 'POST', {})
+  await api('nodes/' + active.id + '/activate', 'POST', {})
+  assert.equal((await api('routing', 'PATCH', {
+    mode: 'domains', groups: ['github'], aiPolicyEnabled: true, aiNodeId: ai.id, aiGroups: ['openai'],
+  }))[0], 200)
+  await api('guard', 'PATCH', { enabled: true })
+  const before = applies()
+
+  const disabling = api('proxy', 'PATCH', { enabled: false })
+  await Promise.race([
+    stopEntered.promise,
+    disabling.then(([code]) => { if (!stops()) assert.fail('disable did not reach Xray stop, HTTP ' + code) }),
+  ])
+  let changed
+  try {
+    changed = service.updateRouting({ domains: ['edited.example.com'] })
+  } finally {
+    allowStop.resolve()
+  }
+  const [code, disabled] = await disabling
+  assert.equal(code, 200)
+  assert.equal(disabled.proxyEnabled, false)
+  assert.equal(disabled.running, false)
+  assert.equal(disabled.routing.mode, 'domains')
+  assert.equal(disabled.activeNodeId, active.id)
+  assert.equal(disabled.previousNodeId, previous.id)
+  assert.equal(disabled.routing.aiNodeId, ai.id)
+  assert.deepEqual((await changed).routing.domains, ['edited.example.com'])
+  const health = await fetch(base + '/healthz')
+  assert.equal(health.status, 200)
+  assert.equal((await health.json()).xrayRunning, false)
+  assert.equal((await fetch(base + '/openclaw/apps/xray-proxy/')).status, 200)
+
+  let probeCalls = 0
+  setProbeResult(() => { probeCalls++ })
+  await service.checkGuard()
+  assert.equal(probeCalls, 0)
+  for (const path of ['nodes/probe', 'proxy/test-active', 'xray/restart']) {
+    const [status, data] = await api(path, 'POST', {})
+    assert.equal(status, 409)
+    assert.equal(data.error.code, 'PROXY_DISABLED')
+  }
+  assert.equal((await api('nodes/' + ai.id, 'PATCH', { fields: { name: '已编辑 AI 节点' } }))[0], 200)
+  assert.equal((await api('nodes/rollback', 'POST', {}))[1].activeNodeId, previous.id)
+  assert.equal(applies(), before)
+  assert.equal(restarts(), 0)
+  assert.equal(startedStates.length, 0)
+  const saved = createStore(directory, { managementPort: 3092 }).initial
+  assert.equal(saved.proxyEnabled, false)
+  assert.equal(saved.activeNodeId, previous.id)
+  assert.deepEqual(saved.routing.domains, ['edited.example.com'])
+  assert.equal(saved.routing.aiNodeId, ai.id)
+
+  const [enableCode, enabled] = await api('proxy', 'PATCH', { enabled: true })
+  assert.equal(enableCode, 200)
+  assert.equal(enabled.proxyEnabled, true)
+  assert.equal(enabled.running, true)
+  assert.equal(enabled.activeNodeId, previous.id)
+  assert.deepEqual(startedStates[0].routing.domains, ['edited.example.com'])
+  assert.equal(startedStates[0].nodes.find(node => node.id === ai.id).name, '已编辑 AI 节点')
+})
+
+test('failed enabling keeps the proxy disabled and keeps diagnostics private', async t => {
+  const { api, directory, fail } = await setup(t)
+  assert.equal((await api('proxy', 'PATCH', { enabled: false }))[0], 200)
+  fail(true)
+  const [status, failure] = await api('proxy', 'PATCH', { enabled: true })
+  assert.equal(status, 502)
+  assert.doesNotMatch(JSON.stringify(failure), /synthetic-password/)
+  const [, current] = await api('status')
+  assert.equal(current.proxyEnabled, false)
+  assert.equal(current.running, false)
+  assert.equal(createStore(directory, { managementPort: 3092 }).initial.proxyEnabled, false)
+})
+
+test('a failed toggle state write recovers the former running state in either direction', async t => {
+  const { api, directory, failSave } = await setup(t)
+  for (const current of [true, false]) {
+    failSave(true)
+    const [code, failure] = await api('proxy', 'PATCH', { enabled: !current })
+    assert.equal(code, 502)
+    assert.equal(failure.error.code, 'PROXY_STATE_NOT_SAVED')
+    assert.doesNotMatch(JSON.stringify(failure), /synthetic-password/)
+    const [, status] = await api('status')
+    assert.equal(status.proxyEnabled, current)
+    assert.equal(status.running, current)
+    assert.equal(createStore(directory, { managementPort: 3092 }).initial.proxyEnabled, current)
+    failSave(false)
+    assert.equal((await api('proxy', 'PATCH', { enabled: !current }))[0], 200)
+  }
 })

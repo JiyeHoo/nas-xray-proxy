@@ -3,24 +3,56 @@
   "id": "xray-proxy",
   "name": "Xray 代理控制台",
   "summary": "用浏览器管理容器内的 Xray HTTP 和 SOCKS5 代理，查看流量、管理订阅、分配出口并检测节点连通性。",
-  "shortDesc": "容器内通用代理，支持四种分流模式、独立 AI 出口与自动故障转移。",
+  "shortDesc": "容器内通用代理，支持一键开关、四种分流模式和独立 AI 出口。",
   "icon": "xray",
   "category": "other",
   "categoryLabel": "网络工具",
   "preferredStorage": "system",
   "defaultDataSubdir": "Xray-Proxy",
   "highlights": [
+    "顶栏一键开启或关闭代理，重新开启时恢复已保存的节点、分流模式和端口",
     "一键切换全局代理、绕过中国大陆、按域名分流或直连，可模拟规则命中",
     "分别选择主出口和 AI 服务出口，实时查看速率、累计流量及节点延迟",
     "支持订阅配额、定时刷新和可选自动故障转移"
   ],
-  "firstUseHint": "导入节点或订阅，选择主出口与分流模式，然后把容器内应用的代理指向总览里的 HTTP 或 SOCKS5 入口。",
+  "firstUseHint": "导入节点或订阅并选择主出口，在顶栏开启代理，再把容器内应用指向总览里的 HTTP 或 SOCKS5 入口。",
   "supportedArch": [
     "arm64",
     "x64"
   ],
-  "defaultVersion": "2.0.0",
+  "defaultVersion": "2.0.1",
   "versions": [
+    {
+      "version": "2.0.1",
+      "strategies": [
+        {
+          "type": "single-binary",
+          "arch": [
+            "arm64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.0-linux-arm64.tar.gz",
+          "sha256": "3335e9e7267551f72fb225124ad4e72a7dae9cac4c1e58c0b1a221679ea48f17"
+        },
+        {
+          "type": "single-binary",
+          "arch": [
+            "x64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.1/xray-proxy-v2.0.0-linux-x64.tar.gz",
+          "sha256": "335df9ea807684503e36f9794cb1f633828522d9e95e9f8034921211782964a5"
+        }
+      ]
+    },
     {
       "version": "2.0.0",
       "strategies": [

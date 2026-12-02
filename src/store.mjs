@@ -95,7 +95,7 @@ export function createStore(home, { managementPort, proxyPort = 10820 }) {
       fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
-      return { schemaVersion: 1, nodes: [], subscriptions: [], activeNodeId: null, previousNodeId: null,
+      return { schemaVersion: 1, nodes: [], subscriptions: [], activeNodeId: null, previousNodeId: null, proxyEnabled: true,
         routing: validateRouting(defaultRouting(proxyPort), managementPort), guard: { ...defaultGuard } }
     }
     try {
@@ -106,6 +106,7 @@ export function createStore(home, { managementPort, proxyPort = 10820 }) {
       const { routingPreset, routingV2, ...state } = JSON.parse(readFileSync(fd, 'utf8'))
       if (state.schemaVersion !== 1 || !Array.isArray(state.nodes) || state.nodes.length > maxNodes ||
           !Array.isArray(state.subscriptions) || state.subscriptions.length > maxSubscriptions ||
+          (Object.hasOwn(state, 'proxyEnabled') && typeof state.proxyEnabled !== 'boolean') ||
           state.nodes.some(node => !isId(node.id) || typeof node.name !== 'string' || !isObject(node.outbound)) ||
           state.subscriptions.some(sub => !isId(sub.id) || typeof sub.url !== 'string') ||
           [state.activeNodeId, state.previousNodeId].some(id => id !== null && !state.nodes.some(node => node.id === id))) {
@@ -116,7 +117,7 @@ export function createStore(home, { managementPort, proxyPort = 10820 }) {
       const selected = routingV2 && isDeepStrictEqual(effectiveLegacy, routingV2.legacy) ? routingV2.routing
         : !routingV2 && presetMatches ? routingPreset?.v2Routing ?? effectiveLegacy : effectiveLegacy
       const routing = resolveAiReference(validateRouting(selected, managementPort), state.nodes)
-      return { ...state, routing, guard: validateGuard(state.guard ?? defaultGuard) }
+      return { ...state, proxyEnabled: state.proxyEnabled ?? true, routing, guard: validateGuard(state.guard ?? defaultGuard) }
     } catch {
       throw new Error('应用状态文件无法读取，请检查数据目录中的私有备份。')
     } finally { closeSync(fd) }

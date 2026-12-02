@@ -68,11 +68,16 @@ export function navView(current, count, mobile = false) {
     ${icon(key)}${mobile ? compact : full}${!mobile && key === 'nodes' && count > 0 ? `<span class="nav-count">${count}</span>` : ''}</button>`).join('')
 }
 
+export function proxyIsEnabled(status) { return status?.proxyEnabled !== false }
+export function proxyIsOnline(status) { return proxyIsEnabled(status) && status?.running === true }
+
 export function brandView(status) {
   const version = status?.version ? String(status.version).replace(/^Xray\s+/i,'') : ''
+  const online = proxyIsOnline(status)
+  const label = !status ? '正在连接' : !proxyIsEnabled(status) ? '代理已关闭' : online ? '内核运行中' : '内核暂不可用'
   return `<div class="brand"><div class="brand-ic">${icon('activity')}</div><div><b>Xray 代理控制台</b>
-    <small><span class="dot-live${status?.running ? '' : ' off'}" aria-hidden="true"></span>
-    ${status?.running ? '内核运行中' : status ? '内核未运行' : '正在连接'}${version ? ' · ' + escape(version) : ''}</small></div></div>`
+    <small><span class="dot-live${online ? '' : ' off'}" aria-hidden="true"></span>
+    ${label}${version ? ' · ' + escape(version) : ''}</small></div></div>`
 }
 
 export function modeView(mode, cards = false) {
@@ -82,9 +87,17 @@ export function modeView(mode, cards = false) {
 }
 
 export function topTools(status, theme) {
-  return `${button('', 'copy-http', {glyph:'copy',kind:'sm icon top-copy', disabled:!httpAddress(status),label:'复制 HTTP 代理地址'})}
+  const enabled = Boolean(status && proxyIsEnabled(status))
+  const online = proxyIsOnline(status)
+  const label = !status ? '读取代理状态' : enabled ? '代理已开启' : '代理已关闭'
+  const detail = enabled && !online ? '<span class="proxy-power-detail">内核暂不可用</span>' : ''
+  return `<button type="button" class="proxy-power${enabled && !online ? ' waiting' : ''}" role="switch" aria-label="代理开关"
+      aria-checked="${enabled}" aria-describedby="proxy-power-help" data-action="toggle-proxy"${status ? '' : ' disabled'}>
+      <span class="proxy-power-text"><strong>${label}</strong>${detail}</span><span class="proxy-power-track" aria-hidden="true"></span>
+    </button><span class="sr-only" id="proxy-power-help">${enabled && !online ? '代理已开启，内核暂不可用。' : ''}关闭代理会断开经过此入口的连接，节点和分流配置会保留。</span>
+    ${button('', 'copy-http', {glyph:'copy',kind:'sm icon top-copy', disabled:!online || !httpAddress(status),label:'复制 HTTP 代理地址'})}
     ${button('', 'theme', {glyph:theme === 'dark' ? 'sun' : 'moon',kind:'sm icon',label:theme === 'dark' ? '切换浅色主题' : '切换深色主题'})}
-    ${button('', 'restart', {glyph:'refresh',kind:'sm icon',disabled:!status,label:'重启独立 Xray 内核'})}`
+    ${button('', 'restart', {glyph:'refresh',kind:'sm icon top-restart',disabled:!enabled,label:'重启独立 Xray 内核'})}`
 }
 
 function httpAddress(status) {
@@ -160,26 +173,29 @@ function activeProbeBadge(node, target) {
 function endpointView(model) {
   const http = httpAddress(model.status)
   const socks = socksAddress(model.status)
-  return `<article class="kpi endpoint"><div class="kpi-top"><span>本机回环入口</span>${pill('容器内','brand')}</div>
-    <div class="kpi-main mono">${escape(http || '未就绪')}${button('', 'copy-http', {glyph:'copy',kind:'sm icon soft',disabled:!http,label:'复制 HTTP 代理地址'})}</div>
-    <div class="kpi-sub mono">SOCKS5 · ${escape(socks || '未启用')}${socks ? button('', 'copy-socks', {glyph:'copy',kind:'sm icon ghost',label:'复制 SOCKS5 代理地址'}) : ''}</div>
-    <div class="btn-group">${button('复制环境变量','copy-env',{kind:'sm soft',disabled:!http})}${button('复制 curl 命令','copy-curl',{kind:'sm ghost',disabled:!http})}</div>
+  const online = proxyIsOnline(model.status)
+  return `<article class="kpi endpoint"><div class="kpi-top"><span>本机回环入口</span>${online ? pill('容器内','brand') : pill('未监听')}</div>
+    <div class="kpi-main mono">${escape(http || '未配置')}${button('', 'copy-http', {glyph:'copy',kind:'sm icon soft',disabled:!online || !http,label:'复制 HTTP 代理地址'})}</div>
+    <div class="kpi-sub mono">SOCKS5 · ${escape(socks || '未启用')}${socks ? button('', 'copy-socks', {glyph:'copy',kind:'sm icon ghost',disabled:!online,label:'复制 SOCKS5 代理地址'}) : ''}</div>
+    <div class="btn-group">${button('复制环境变量','copy-env',{kind:'sm soft',disabled:!online || !http})}${button('复制 curl 命令','copy-curl',{kind:'sm ghost',disabled:!online || !http})}</div>
   </article>`
 }
 
-export function sidebarTraffic(traffic) {
+export function sidebarTraffic(traffic,status) {
+  if (status && !proxyIsEnabled(status)) return '<div class="speed-card"><p class="hint">代理已关闭，流量采样已停止。</p></div>'
   const available = traffic?.available
   return `<div class="speed-card"><div class="speed-row mono"><span class="speed-dn">↓ ${rate(traffic?.rates?.downlink)}</span><span class="speed-up">↑ ${rate(traffic?.rates?.uplink)}</span></div>
     ${chart(traffic,true)}<div class="speed-total"><span>本次累计</span><span class="mono">${available ? '↓ ' + bytes(traffic.totals?.downlink) + ' · ↑ ' + bytes(traffic.totals?.uplink) : '—'}</span></div></div>`
 }
 
 export function overviewTraffic(traffic, status) {
+  if (!proxyIsEnabled(status)) return '<div class="section-head"><h2>实时流量</h2></div><div class="chart-box chart-unavailable"><p class="hint">代理已关闭，流量采样已停止。</p></div>'
   const available = traffic?.available
   return `<div class="section-head"><div><h2>实时流量</h2><p class="hint">最近 60 秒 · 运行 <b class="mono">${duration(traffic?.uptimeSec ?? status.uptimeSec)}</b></p></div>
     <div class="rate-meta mono"><b class="speed-dn">↓ ${rate(traffic?.rates?.downlink)}</b><b class="speed-up">↑ ${rate(traffic?.rates?.uplink)}</b></div></div>
     ${available ? `<div class="chart-box">${chart(traffic)}</div><div class="chart-period mono"><span>60 秒前</span><span>现在</span></div>
       <div class="rate-meta chart-meta small">本次累计 <b class="speed-dn mono">↓ ${bytes(traffic.totals?.downlink)}</b><b class="speed-up mono">↑ ${bytes(traffic.totals?.uplink)}</b></div>`
-      : '<div class="chart-box chart-unavailable"><p class="hint">内核未提供实时采样</p></div>'}`
+      : `<div class="chart-box chart-unavailable"><p class="hint">${proxyIsOnline(status) ? '内核未提供实时采样' : '内核暂不可用，等待采样。'}</p></div>`}`
 }
 
 function routeTest(model) {
@@ -187,7 +203,7 @@ function routeTest(model) {
   const labels = {ai:['AI 专用出口','purple'],main:['主出口','brand'],direct:['本机直连','ok'],reject:['拒绝连接','err'],unknown:['由运行时判定','warn']}
   const [label,tone] = labels[ruleResult?.action] || labels.unknown
   return `<section class="card" aria-labelledby="rule-heading">
-    <div class="section-head"><div><h2 id="rule-heading">分流命中检测</h2><p class="hint">按已保存的分流规则模拟请求去向。</p></div></div>
+    <div class="section-head"><div><h2 id="rule-heading">分流命中检测</h2><p class="hint">按已保存的分流规则模拟请求去向。${!proxyIsEnabled(model.status) ? '代理关闭时仍可模拟。' : ''}</p></div></div>
     <form id="rule-form" class="tester-bar"><label for="rule-host" class="sr-only">域名或网址</label>
       <input type="text" id="rule-host" name="host" required maxlength="2048" spellcheck="false" autocomplete="off" placeholder="例如 api.openai.com" value="${escape(ruleInput)}">
       <button type="submit" class="btn brand" data-busy-lock>检测去向</button></form>
@@ -199,30 +215,34 @@ function routeTest(model) {
 
 export function overviewView(model) {
   const {status, routing, nodes} = model
+  const enabled = proxyIsEnabled(status)
+  const online = proxyIsOnline(status)
   const main = nodes.find(node => node.id === status.activeNodeId)
   const ai = nodes.find(node => node.id === routing.aiNodeId)
   const aiEnabled = routing.aiPolicyEnabled && supportsAi(routing.mode)
   const exit = status.activeProbes?.[model.probeTarget] ?? (model.probeTarget === 'openai' ? status.activeProbe : null)
   const detected = describeProbe(exit)
   const location = main?.probes?.cloudflare?.exitIpMasked || main?.lastExitIpMasked
-  const aiStatus = aiEnabled ? pill('已启用','purple') : pill(routing.aiPolicyEnabled ? '当前模式暂停' : '未启用')
+  const aiStatus = aiEnabled && online ? pill('已启用','purple') : pill(routing.aiPolicyEnabled ? (online ? '当前模式暂停' : '已暂停') : '未启用')
   return `<div class="stack">
+    ${!enabled ? '<p class="power-banner"><strong>代理已关闭</strong>节点和分流设置已保留，开启后即使用当前配置。</p>'
+      : !online ? '<p class="power-banner warning"><strong>代理已开启</strong>内核暂不可用，可尝试重启独立内核。</p>' : ''}
     <div class="hero-kpis">
-      <article class="kpi"><div class="kpi-top"><span>默认主出口</span>${activeProbeBadge(main,model.probeTarget)}</div>
+      <article class="kpi"><div class="kpi-top"><span>默认主出口</span>${online ? activeProbeBadge(main,model.probeTarget) : pill(main ? '节点已保留' : '未选择')}</div>
         <div class="kpi-main">${escape(status.activeNodeName || main?.name || '未选择节点')}</div>
         <div class="kpi-sub">${escape(routingModes[routing.mode]?.[0] || '')}
           ${main ? ' · ' + escape(protocolLabels[main.protocol] || main.protocol) : ''}
-          ${location ? ` · <code>${escape(location)}</code>` : ''}</div>
+          ${online && location ? ` · <code>${escape(location)}</code>` : ''}</div>
         <div class="btn-group">${targetSelector(model,'overview-target')}
-          ${button('实测入口','probe-active',{kind:'sm soft',disabled:!status.running||(!status.activeNodeId&&routing.mode!=='direct')})}</div>
-        <div class="btn-group">${button('选最快节点','pick-fastest',{kind:'sm ghost',glyph:'spark',disabled:nodes.length===0})}
+          ${button('实测入口','probe-active',{kind:'sm soft',disabled:!online || (!status.activeNodeId && routing.mode !== 'direct')})}</div>
+        <div class="btn-group">${button('选最快节点','pick-fastest',{kind:'sm ghost',glyph:'spark',disabled:!online || !nodes.length})}
           ${button('切回上一节点','rollback',{kind:'sm ghost',glyph:'undo',disabled:!status.previousNodeId})}</div>
-        ${exit ? `<p class="hint">${escape([targetLabel(model),detected.text,exit.statusCode && 'HTTP '+exit.statusCode,describeProbeRoute(exit.route)].filter(Boolean).join(' · '))}</p>` : ''}
+        ${online && exit ? `<p class="hint">${escape([targetLabel(model),detected.text,exit.statusCode && 'HTTP '+exit.statusCode,describeProbeRoute(exit.route)].filter(Boolean).join(' · '))}</p>` : ''}
       </article>
       <article class="kpi ai"><div class="kpi-top"><span>AI 服务专用出口</span>${aiStatus}</div>
         <div class="kpi-main">${escape(ai?.name || status.aiNodeName || status.aiNode?.name || '未指定节点')}</div>
         <div class="kpi-sub">${escape((routing.aiGroups || []).map(group => groups[group]).filter(Boolean).join(' / ') || '未选择服务范围')}</div>
-        ${ai && aiEnabled ? `<div class="pill-row">${activeProbeBadge(ai,'openai')}</div>` : ''}
+        ${online && ai && aiEnabled ? `<div class="pill-row">${activeProbeBadge(ai,'openai')}</div>` : ''}
         <div class="btn-group">${button('配置 AI 专口','go-routing',{kind:'sm soft'})}
           ${aiEnabled ? button('关闭','toggle-ai',{kind:'sm ghost'}) : ai && supportsAi(routing.mode) ? button('启用','toggle-ai',{kind:'sm ghost'}) : ''}</div>
       </article>
@@ -257,7 +277,7 @@ function nodeCard(node, model) {
         ${node.retained ? pill('订阅已移除','warn') : ''}</div>
         <div class="btn-group">
           ${button(ai ? 'AI 专口' : '设为 AI', 'set-ai', {kind:'sm ghost',id:node.id,disabled:!supportsAi(model.routing.mode) || (ai && model.routing.aiPolicyEnabled),label:'设为 AI 专口 ' + node.name})}
-          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,label:'测速 ' + node.name})}
+          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,disabled:!proxyIsOnline(model.status),label:'测速 ' + node.name})}
           ${button('', 'edit-node', {kind:'sm icon ghost',glyph:'edit',id:node.id,label:'编辑 ' + node.name})}
           ${button('', 'delete-node', {kind:'sm icon ghost',glyph:'trash',id:node.id,disabled:main,label:'删除 ' + node.name})}
         </div>
@@ -293,6 +313,7 @@ export function cardsView(model) {
 
 export function nodesView(model) {
   const count = model.nodes.filter(node => probeFor(node,model.probeTarget)?.status === 'ok').length
+  const online = proxyIsOnline(model.status)
   return `<div class="stack"><section class="node-toolbar" aria-label="节点筛选">
     <div class="toolbar-left"><label class="sr-only" for="node-search">搜索节点</label>
       <input type="search" class="search-input node-search" id="node-search" value="${escape(model.nodeQuery)}" placeholder="搜索节点名、地区或协议…">
@@ -301,13 +322,13 @@ export function nodesView(model) {
         ${option('latency','延迟优先',model.nodeSort)}${option('name','名称排序',model.nodeSort)}${option('default','默认顺序',model.nodeSort)}
       </select></label>
     </div>
-    <div class="btn-group">${button('全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!model.nodes.length})}
-      ${button('选最快可用','pick-fastest',{kind:'sm brand',glyph:'spark',disabled:!model.nodes.length})}
+    <div class="btn-group">${button('全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!online || !model.nodes.length})}
+      ${button('选最快可用','pick-fastest',{kind:'sm brand',glyph:'spark',disabled:!online || !model.nodes.length})}
       ${button('清理不可达','prune',{kind:'sm danger',disabled:!model.nodes.length})}
     </div>
     <div class="toolbar filter-row"><div class="filter-actions" aria-label="按测速结果筛选">${Object.entries(statusFilters).map(([value,label]) =>
       `<button type="button" class="btn sm ghost" data-action="filter-nodes" data-id="${value}" aria-pressed="${model.nodeStatus === value}">${label}</button>`).join('')}</div>
-      <small class="hint">${model.nodes.length} 个节点 · ${count} 个可访问 ${escape(targetLabel(model))}</small></div></section>
+      <small class="hint">${model.nodes.length} 个节点 · ${online ? `${count} 个可访问 ${escape(targetLabel(model))}` : '测速已暂停，列表显示已有结果'}</small></div></section>
     <div class="node-grid" id="node-grid">${cardsView(model)}</div></div>`
 }
 
@@ -321,6 +342,7 @@ function settingSwitch(name, label, value, disabled = false) {
 
 export function routingView(model) {
   const {status} = model
+  const online = proxyIsOnline(status)
   const config = {...model.routing,...model.routingDraft}
   const {mode,proxyPort,socksEnabled,socksPort,unmatched,aiPolicyEnabled,aiNodeId} = config
   const aiMode = supportsAi(model.routing.mode)
@@ -346,9 +368,9 @@ export function routingView(model) {
         <p class="hint">应用需在同一容器或共享代理的网络命名空间。回环入口只影响已接入的客户端。</p></div>
         <pre class="log-term"><code>${escape(connectCommand(status,'env') || 'HTTP 代理尚未就绪')}
 ${escape(connectCommand(status,'curl'))}</code></pre>
-        <p class="hint">也可以直接在应用中填入 HTTP 或 SOCKS5 地址。SOCKS5 入口须先启用。</p>
-        <div class="btn-group">${button('复制环境变量','copy-env',{kind:'sm soft',disabled:!httpAddress(status)})}
-          ${button('复制 curl 命令','copy-curl',{kind:'sm soft',disabled:!httpAddress(status)})}${socksAddress(status) ? button('复制 SOCKS5','copy-socks',{kind:'sm soft'}) : ''}</div>
+        <p class="hint">${online ? '也可以直接在应用中填入 HTTP 或 SOCKS5 地址。SOCKS5 入口须先启用。' : '入口暂未监听。配置仍可保存，等待代理恢复后再接入应用。'}</p>
+        <div class="btn-group">${button('复制环境变量','copy-env',{kind:'sm soft',disabled:!online || !httpAddress(status)})}
+          ${button('复制 curl 命令','copy-curl',{kind:'sm soft',disabled:!online || !httpAddress(status)})}${socksAddress(status) ? button('复制 SOCKS5','copy-socks',{kind:'sm soft',disabled:!online}) : ''}</div>
         <details class="connect-example"><summary>DeepSeek Harness 接入示例</summary>
           <p class="hint">DSH 可以使用本机 HTTP 地址，已有专用 HTTP 转接时可仅将目标域名的出站指向这里。接入后新建会话验证流式回复。</p>
         </details>
@@ -431,10 +453,14 @@ export function filteredLogs(model) {
 export function guardView(model) {
   const {guard,status} = model
   const fields = model.guardDraft || guard || {}
+  const enabled = proxyIsEnabled(status)
+  const online = proxyIsOnline(status)
+  const runtime = online ? pill('运行中','ok') : enabled ? pill('内核暂不可用','warn') : pill('代理已关闭')
   return `<div class="stack">
     <div class="grid-2">
       <section class="card stack">
-        <div class="toolbar"><div><h2>自动故障转移</h2><p class="hint">连续探测失败后，从可用的节点中切换至最快的主出口。</p></div>${pill(guard?.enabled ? '已启用' : '已关闭', guard?.enabled ? 'ok' : 'off')}</div>
+        <div class="toolbar"><div><h2>自动故障转移</h2><p class="hint">${online ? '连续探测失败后，从可用的节点中切换至最快的主出口。' : '入口暂未监听。已启用的守护会在代理恢复运行时继续巡检。'}</p></div>
+        ${guard?.enabled ? (online ? pill('已启用','ok') : pill('已暂停')) : pill('已关闭')}</div>
         <form id="guard-form" class="form">
           ${settingSwitch('enabled','启用自动故障转移',fields.enabled)}
           <div class="form-grid">
@@ -448,13 +474,13 @@ export function guardView(model) {
         <div id="guard-summary">${guardSummary(guard)}</div>
       </section>
       <section class="card stack">
-        <div class="toolbar"><div><h2>独立 Xray 内核</h2><p class="hint">仅监听回环地址，独立于 OpenClaw 的 10808。</p></div>${pill(status.running ? '运行中' : '未运行',status.running ? 'ok' : 'off')}</div>
+        <div class="toolbar"><div><h2>独立 Xray 内核</h2><p class="hint">仅监听回环地址，独立于 OpenClaw 的 10808。</p></div>${runtime}</div>
         <dl class="runtime-list"><div><dt>内核版本</dt><dd class="mono">${escape(status.version || '—')}</dd></div>
-          <div><dt>运行时长</dt><dd class="mono">${duration(model.traffic?.uptimeSec ?? status.uptimeSec)}</dd></div>
-          <div><dt>当前主出口</dt><dd>${escape(status.activeNodeName || '未选择')}</dd></div></dl>
-        <div class="row-setting"><div><b>HTTP 监听</b><span class="mono">${escape(httpAddress(status) || '—')}</span></div></div>
-        <div class="row-setting"><div><b>SOCKS5 监听</b><span class="mono">${escape(socksAddress(status) || '未启用')}</span></div></div>
-        <div class="btn-group">${button('重启内核','restart',{kind:'soft',glyph:'refresh'})}
+          <div><dt>运行时长</dt><dd class="mono">${online ? duration(model.traffic?.uptimeSec ?? status.uptimeSec) : '—'}</dd></div>
+          <div><dt>${online ? '当前主出口' : '选定主出口'}</dt><dd>${escape(status.activeNodeName || '未选择')}</dd></div></dl>
+        <div class="row-setting"><div><b>HTTP 入口</b><span class="mono">${escape(httpAddress(status) || '—')}${online || !httpAddress(status) ? '' : ' · 未监听'}</span></div></div>
+        <div class="row-setting"><div><b>SOCKS5 入口</b><span class="mono">${escape(socksAddress(status) || '未启用')}${online || !socksAddress(status) ? '' : ' · 未监听'}</span></div></div>
+        <div class="btn-group">${button('重启内核','restart',{kind:'soft',glyph:'refresh',disabled:!enabled})}
           ${button('回退上一个节点','rollback',{kind:'soft',glyph:'undo',disabled:!status.previousNodeId})}</div>
       </section>
     </div>

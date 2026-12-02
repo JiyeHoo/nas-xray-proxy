@@ -53,7 +53,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => stop().catch(() => { process.exitCode = 1 }))
   try {
-    await manager.start(store.initial)
+    if (store.initial.proxyEnabled) await manager.start(store.initial)
     if (stopping) return
     server.listen(port, values.host)
     await once(server, 'listening')

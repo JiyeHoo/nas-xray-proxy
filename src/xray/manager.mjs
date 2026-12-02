@@ -19,6 +19,10 @@ function problem(status, code, message) {
   return Object.assign(new Error(message), { status, statusCode: status, code })
 }
 
+function requireEnabled(state) {
+  if (state.proxyEnabled === false) throw problem(409, 'PROXY_DISABLED', '请先开启代理服务。')
+}
+
 function running(record) {
   return record?.spawned && record.child.exitCode === null && record.child.signalCode === null && !record.failed
 }
@@ -155,7 +159,7 @@ export function createXrayManager({ binary, home, managementPort }) {
     }
   }
 
-  async function checkPorts(state) {
+  async function checkPorts(state, verifyAvailable) {
     try {
       assertProxyPorts(state.routing, managementPort)
     } catch {
@@ -163,6 +167,7 @@ export function createXrayManager({ binary, home, managementPort }) {
     }
     const ports = [state.routing.proxyPort]
     if (state.routing.socksEnabled) ports.push(state.routing.socksPort)
+    if (!verifyAvailable) return ports
     const owned = running(record) ? record.ports : []
     for (const port of ports) {
       if (owned.includes(port)) continue
@@ -175,12 +180,18 @@ export function createXrayManager({ binary, home, managementPort }) {
     return ports
   }
 
-  async function prepare(state) {
-    const ports = await checkPorts(state)
+  async function prepare(state, { verifyAvailable = true } = {}) {
+    const ports = await checkPorts(state, verifyAvailable)
     const excluded = [state.routing.proxyPort, state.routing.socksPort, managementPort]
     async function internalPort() {
       let port
-      do { port = await availablePort(0) } while (!availableInternalPort(port, excluded))
+      if (verifyAvailable) {
+        do { port = await availablePort(0) } while (!availableInternalPort(port, excluded))
+      } else {
+        // A config-only preflight validates listeners without opening any sockets.
+        port = 49152
+        while (!availableInternalPort(port, excluded)) port++
+      }
       excluded.push(port)
       ports.push(port)
       return port
@@ -211,7 +222,7 @@ export function createXrayManager({ binary, home, managementPort }) {
       }
       throw problem(422, 'XRAY_CONFIG_REJECTED', error.killed ? 'Xray 配置校验超时' : 'Xray 内核拒绝候选配置')
     }
-    if (version === null) {
+    if (verifyAvailable && version === null) {
       try {
         const { stdout } = await runFile(command, ['version'], {
           env, cwd: directory, timeout: 1500, maxBuffer: 8 * 1024, killSignal: 'SIGKILL',
@@ -274,6 +285,7 @@ export function createXrayManager({ binary, home, managementPort }) {
   }
 
   async function switchTo(state) {
+    requireEnabled(state)
     const prepared = await prepare(state)
     try {
       await activate(prepared)
@@ -289,8 +301,16 @@ export function createXrayManager({ binary, home, managementPort }) {
     })
   }
 
+  function validate(state) {
+    return sequential(async () => {
+      const prepared = await prepare(state, { verifyAvailable: false })
+      await rm(prepared.path, { force: true })
+    })
+  }
+
   function apply(candidate, previous, persist) {
     return sequential(async () => {
+      requireEnabled(candidate)
       const prepared = await prepare(candidate)
       try {
         await activate(prepared)
@@ -331,5 +351,5 @@ export function createXrayManager({ binary, home, managementPort }) {
     return status().running && record.endpoint ? { ...record.endpoint } : null
   }
 
-  return { start, apply, restart, stop, status, probeEndpoint, traffic, trafficStatus, evaluateDomainRule: testRouting, logs: () => [...log] }
+  return { start, validate, apply, restart, stop, status, probeEndpoint, traffic, trafficStatus, evaluateDomainRule: testRouting, logs: () => [...log] }
 }
