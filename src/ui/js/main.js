@@ -1,6 +1,6 @@
 import {request, nodePath, subPath} from './api.js'
 import {
-  brandView, button, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
+  brandView, button, canProbeNodes, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
   empty, escape, filteredLogs, guardSummary, guardView, importView, manualView, modeView, navView,
   nodeFields, nodesView, overviewTraffic, overviewView, proxyIsEnabled, proxyIsOnline, routingModes, routingView, sidebarTraffic,
   subForm, subscriptionsView, supportsAi, topTools, views,
@@ -600,12 +600,14 @@ document.addEventListener('click',event=>{
       })
       break
     case 'probe-active':
+      if (proxyIsOnline(state.status)) void onProbe(action,id,target)
+      break
     case 'probe-node':
     case 'probe-all':
-      if (proxyIsOnline(state.status) && (action!=='probe-node' || node)) void onProbe(action,id,target)
+      if (canProbeNodes(state.status) && (action!=='probe-node' || node)) void onProbe(action,id,target)
       break
     case 'pick-fastest':
-      if (!proxyIsOnline(state.status)) break
+      if (!canProbeNodes(state.status)) break
       perform(()=>post('nodes/activate-fastest',{target:target.id,probeFirst:true}),{
         progress:`正在选择到 ${target.label} 最快的可用节点…`,success:'已选择最快可用节点。',finish:()=>{state.ruleResult=null},
       })

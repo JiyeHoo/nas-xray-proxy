@@ -22,7 +22,7 @@ if (process.argv[2] === 'version') {
   console.log('Xray 26.11.9 (test)')
   process.exit()
 }
-const config = JSON.parse(readFileSync(process.argv.at(-1)))
+const config = JSON.parse(readFileSync(process.argv.at(-1) === 'stdin:' ? 0 : process.argv.at(-1)))
 const labels = config.outbounds.map(outbound => outbound.settings?.label)
 if (process.argv.includes('-test')) {
   if (labels.includes('invalid')) console.error('secret-password')
@@ -137,6 +137,106 @@ test('cleans up its Xray after abrupt termination of the management process', as
   app.kill('SIGKILL')
   await once(app, 'exit')
   for (let attempts = 0; attempts < 100 && await connect(state.routing.proxyPort); attempts++) await delay(25)
+  assert.equal(await connect(state.routing.proxyPort), false)
+})
+
+test('single-use probes do not touch primary configuration or listeners and release the port on callback failure', async t => {
+  const { home, binary, state } = await fixture(t)
+  const manager = createXrayManager({ home, binary, managementPort: 3092 })
+  t.after(() => manager.close())
+  const businessConfig = join(home, 'xray.config.json')
+  await writeFile(businessConfig, 'business config must stay untouched', { mode: 0o600 })
+  let probePort
+  const rejected = new Error('fixture rejects callback')
+  await assert.rejects(manager.withProbeEndpoint(state.nodes, async (endpoint, signal) => {
+    probePort = endpoint.port
+    assert.equal(endpoint.host, host)
+    assert.equal(signal.aborted, false)
+    assert.equal(Buffer.from(endpoint.secret, 'base64url').length, 32)
+    assert.equal(await connect(probePort), true)
+    assert.equal(await connect(state.routing.proxyPort), false)
+    assert.equal(await connect(state.routing.socksPort), false)
+    assert.equal(manager.status().running, false)
+    assert.equal(manager.probeEndpoint(), null)
+    throw rejected
+  }, { excludePorts: [state.routing.proxyPort, state.routing.socksPort] }), rejected)
+  assert.equal(await connect(probePort), false)
+  assert.equal(await readFile(businessConfig, 'utf8'), 'business config must stay untouched')
+})
+
+test('temporary probe worker exit and application shutdown cancel the callback', async t => {
+  const { home, binary, state } = await fixture(t)
+  const manager = createXrayManager({ home, binary, managementPort: 3092 })
+  t.after(() => manager.close())
+  let probePort
+  await assert.rejects(manager.withProbeEndpoint(state.nodes, async (endpoint, signal) => {
+    probePort = endpoint.port
+    const pid = Number(await readFile(join(home, 'fixture.pid'), 'utf8'))
+    const aborted = once(signal, 'abort')
+    process.kill(pid, 'SIGTERM')
+    await aborted
+    assert.equal(signal.aborted, true)
+  }), { code: 'PROBE_UNAVAILABLE' })
+  assert.equal(await connect(probePort), false)
+
+  const { promise: ready, resolve: begin } = Promise.withResolvers()
+  const pending = manager.withProbeEndpoint(state.nodes, async (endpoint, signal) => {
+    const aborted = once(signal, 'abort')
+    begin(endpoint.port)
+    await aborted
+    assert.equal(signal.aborted, true)
+  })
+  const rejected = assert.rejects(pending, { code: 'PROBE_UNAVAILABLE' })
+  probePort = await ready
+  assert.equal(await connect(probePort), true)
+  await manager.close()
+  await rejected
+  assert.equal(await connect(probePort), false)
+})
+
+test('the primary can start during a single-use probe and abrupt parent exit reaps the probe', async t => {
+  const { home, binary, state } = await fixture(t)
+  const code = `import { createXrayManager } from ${JSON.stringify(managedCode)};
+    const manager = createXrayManager(${JSON.stringify({ home, binary })});
+    const state = ${JSON.stringify(state)};
+    await manager.withProbeEndpoint(state.nodes, async ({ port }) => {
+      await manager.start(state);
+      process.send({ port, primaryPort: manager.probeEndpoint().port });
+      await new Promise(() => {});
+    }, { excludePorts: [state.routing.proxyPort, state.routing.socksPort] });`
+  const app = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  t.after(() => { if (app.exitCode === null && app.signalCode === null) app.kill('SIGKILL') })
+  const [{ port, primaryPort }] = await once(app, 'message', { signal: AbortSignal.timeout(5_000) })
+  assert.notEqual(port, primaryPort)
+  assert.equal(await connect(state.routing.proxyPort), true)
+  assert.equal(await connect(port), true)
+  app.kill('SIGKILL')
+  await once(app, 'exit')
+  for (let attempts = 0; attempts < 100 && await connect(port); attempts++) await delay(25)
+  assert.equal(await connect(port), false)
+})
+
+test('official Xray accepts the transient stdin config and requires probe authentication', {
+  skip: !process.env.XRAY_TEST_BINARY,
+}, async t => {
+  const { home, binary, state } = await fixture(t, true)
+  const manager = createXrayManager({ home, binary, managementPort: 3092 })
+  t.after(() => manager.close())
+  const port = await manager.withProbeEndpoint(state.nodes, async (endpoint, signal) => {
+    assert.equal(existsSync(join(home, 'xray.config.json')), false)
+    assert.equal(manager.status().running, false)
+    const status = await new Promise((resolve, reject) => {
+      const req = request({ host, port: endpoint.port, method: 'CONNECT', path: 'api.openai.com:443', agent: false,
+        signal: AbortSignal.timeout(2500), headers: { Host: 'api.openai.com:443' } })
+      req.once('connect', (response, socket) => { socket.destroy(); resolve(response.statusCode) })
+      req.once('error', reject)
+      req.end()
+    })
+    assert.equal(status, 407)
+    assert.equal(signal.aborted, false)
+    return endpoint.port
+  }, { excludePorts: [state.routing.proxyPort, state.routing.socksPort] })
+  assert.equal(await connect(port), false)
   assert.equal(await connect(state.routing.proxyPort), false)
 })
 

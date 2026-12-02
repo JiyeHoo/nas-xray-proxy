@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { compileXray, evaluateDomainRule, routesThroughNode } from '../src/xray/compiler.mjs'
+import { compileProbeXray, compileXray, evaluateDomainRule, routesThroughNode } from '../src/xray/compiler.mjs'
 import { loadGeoMatcher } from '../src/xray/geo.mjs'
 
 const nodes = ['one', 'two'].map(id => ({ id, outbound: { protocol: 'shadowsocks', tag: 'regenerate' } }))
@@ -38,6 +38,21 @@ test('binds all listeners to loopback and limits probe users to three target hos
   const business = configuration.routing.rules[3]
   assert.equal(business.outboundTag, 'node_two')
   assert.equal(business.domain.filter(domain => domain === 'domain:example.org').length, 1)
+})
+
+test('single-use probes compile only the authenticated loopback listener and selected outbound', () => {
+  const config = compileProbeXray([nodes[1]], options)
+  assert.deepEqual(config.inbounds, [{ tag: 'probe-http', listen: '127.0.0.1', port: options.probePort, protocol: 'http',
+    settings: { accounts: [{ user: 'node_two', pass: options.probeSecret }] } }])
+  assert.deepEqual(config.outbounds.map(({ tag }) => tag), ['reject', 'node_two'])
+  assert.deepEqual(config.routing.rules, [
+    { type: 'field', inboundTag: ['probe-http'], user: ['node_two'],
+      domain: ['full:www.cloudflare.com', 'full:github.com', 'full:api.openai.com'], network: 'tcp', port: '443', outboundTag: 'node_two' },
+    { type: 'field', inboundTag: ['probe-http'], outboundTag: 'reject' },
+  ])
+  assert.equal(config.stats, undefined)
+  assert.equal(config.api, undefined)
+  assert.throws(() => compileProbeXray(nodes, { ...options, excludePorts: [options.probePort] }), /测速监听参数无效/)
 })
 
 test('sends both business listeners to the active node in all mode', () => {

@@ -48,8 +48,7 @@ export async function main(argv = process.argv.slice(2)) {
     stopping = true
     server.close()
     server.closeAllConnections()
-    await service.close()
-    await manager.stop()
+    await Promise.all([service.close(), manager.close()])
   }
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => stop().catch(() => { process.exitCode = 1 }))
   try {

@@ -159,6 +159,47 @@ export function evaluateDomainRule(state, rawInput, { geo = fallbackGeo, address
   }
 }
 
+function compileNodeOutbounds(nodes) {
+  const tags = new Set()
+  const outbounds = nodes.map(({ id, outbound }) => {
+    const tag = nodeTag(id)
+    if (tags.has(tag) || !protocols.has(outbound?.protocol)) throw new Error('节点配置无效或重复')
+    tags.add(tag)
+    return { ...outbound, tag }
+  })
+  return { tags, outbounds }
+}
+
+function compileProbe(tags, { probePort, probeSecret, excludePorts }) {
+  if (!availableInternalPort(probePort, excludePorts) ||
+      typeof probeSecret !== 'string' || !/^[a-z\d_-]{1,256}$/i.test(probeSecret)) {
+    throw new Error('测速监听参数无效')
+  }
+  const inboundTag = [inboundTags.probe]
+  return {
+    inbound: { tag: inboundTags.probe, listen: loopback, port: probePort, protocol: 'http',
+      settings: { accounts: [...tags].map(user => ({ user, pass: probeSecret })) } },
+    rules: [
+      ...[...tags].map(tag => ({
+        type: 'field', inboundTag, user: [tag], domain: [...probeDomains], network: 'tcp', port: '443', outboundTag: tag,
+      })),
+      { type: 'field', inboundTag, outboundTag: outboundTags.reject },
+    ],
+  }
+}
+
+export function compileProbeXray(nodes, { probePort, probeSecret, excludePorts = [] }) {
+  const { tags, outbounds } = compileNodeOutbounds(nodes)
+  if (!tags.size) throw new Error('请选择需要测速的节点')
+  const { inbound, rules } = compileProbe(tags, { probePort, probeSecret, excludePorts })
+  return {
+    log: { loglevel: 'none' },
+    inbounds: [inbound],
+    outbounds: [{ tag: outboundTags.reject, protocol: 'blackhole' }, ...outbounds],
+    routing: { domainStrategy: 'AsIs', rules },
+  }
+}
+
 export function compileXray(state, { probePort, probeSecret, statsPort, managementPort } = {}) {
   const { routing, nodes, activeNodeId } = state
   assertProxyPorts(routing, managementPort)
@@ -173,13 +214,7 @@ export function compileXray(state, { probePort, probeSecret, statsPort, manageme
   }
   const businessInbounds = inbounds.map(({ tag }) => tag)
 
-  const tags = new Set()
-  const nodeOutbounds = nodes.map(({ id, outbound }) => {
-    const tag = nodeTag(id)
-    if (tags.has(tag) || !protocols.has(outbound?.protocol)) throw new Error('节点配置无效或重复')
-    tags.add(tag)
-    return { ...outbound, tag }
-  })
+  const { tags, outbounds: nodeOutbounds } = compileNodeOutbounds(nodes)
   const activeTag = activeNodeId == null ? outboundTags.reject : nodeTag(activeNodeId)
   if (activeNodeId != null && !tags.has(activeTag)) throw new Error('当前节点不存在')
 
@@ -198,21 +233,9 @@ export function compileXray(state, { probePort, probeSecret, statsPort, manageme
     }
   }
   if (tags.size) {
-    if (!availableInternalPort(probePort, [routing.proxyPort, routing.socksPort, managementPort, statsPort]) ||
-        typeof probeSecret !== 'string' || !/^[a-z\d_-]{1,256}$/i.test(probeSecret)) {
-      throw new Error('测速监听参数无效')
-    }
-    inbounds.push({
-      tag: inboundTags.probe, listen: loopback, port: probePort, protocol: 'http',
-      settings: { accounts: [...tags].map(user => ({ user, pass: probeSecret })) },
-    })
-    for (const tag of tags) {
-      rules.push({
-        type: 'field', inboundTag: [inboundTags.probe], user: [tag], domain: [...probeDomains],
-        network: 'tcp', port: '443', outboundTag: tag,
-      })
-    }
-    rules.push({ type: 'field', inboundTag: [inboundTags.probe], outboundTag: outboundTags.reject })
+    const probe = compileProbe(tags, { probePort, probeSecret, excludePorts: [routing.proxyPort, routing.socksPort, managementPort, statsPort] })
+    inbounds.push(probe.inbound)
+    rules.push(...probe.rules)
   }
 
   return {

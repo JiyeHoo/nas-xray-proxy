@@ -14,7 +14,7 @@ const pass = 'synthetic-password-not-for-output'
 const subscription = 'https://example.com/feed?token=synthetic-subscription-secret'
 const sample = (name, address) => ({ protocol: 'shadowsocks', name, address, port: 443, method: 'aes-256-gcm', password: pass })
 
-async function setup(t, { beforeStop = () => {} } = {}) {
+async function setup(t, { beforeStop = () => {}, beforeIsolatedProbe = () => {} } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'proxy-api-'))
   const disk = createStore(directory, { managementPort: 3092 })
   let shouldFailSave = false
@@ -30,6 +30,8 @@ async function setup(t, { beforeStop = () => {} } = {}) {
   let stopCount = 0
   let running = true
   const startedStates = []
+  const isolatedProbeBatches = []
+  const isolatedProbeEndpoint = { host: '127.0.0.1', port: 32124, secret: 'isolated-synthetic-credential' }
   let shouldFail = false
   let probeGeneration = 0
   let clock = Date.now()
@@ -38,6 +40,12 @@ async function setup(t, { beforeStop = () => {} } = {}) {
   const manager = {
     status: () => ({ running, version: '26.11.9' }),
     probeEndpoint: () => running ? { host: '127.0.0.1', port: 32123, secret: pass + probeGeneration } : null,
+    async withProbeEndpoint(nodes, probe) {
+      assert.equal(running, false)
+      isolatedProbeBatches.push(nodes.map(node => node.id))
+      await beforeIsolatedProbe()
+      return probe(isolatedProbeEndpoint)
+    },
     async start(candidate) {
       startedStates.push(candidate)
       if (shouldFail) throw Object.assign(new Error(pass), { status: 502, code: 'XRAY_START_FAILED' })
@@ -58,7 +66,10 @@ async function setup(t, { beforeStop = () => {} } = {}) {
   }
   const service = createService({ store, manager, managementPort: 3092, now: () => clock,
     loadSubscription: async () => remote,
-    probeCandidates: async (nodes, endpoint, { target }) => nodes.map(node => probeResult(node, target)),
+    probeCandidates: async (nodes, endpoint, { target }) => {
+      if (!running) assert.deepEqual(endpoint, isolatedProbeEndpoint)
+      return nodes.map(node => probeResult(node, target))
+    },
     probeCurrent: async (port, { target }) => target === 'openai'
       ? { status: 'blocked', statusCode: 403, latencyMs: 32 }
       : { status: 'ok', statusCode: 200, latencyMs: 21 },
@@ -84,7 +95,7 @@ async function setup(t, { beforeStop = () => {} } = {}) {
     setProbeResult: fn => { probeResult = fn }, reloadProbes: () => { probeGeneration++ },
     fail: value => { shouldFail = value }, failSave: value => { shouldFailSave = value },
     applies: () => candidateCount, restarts: () => restartCount,
-    stops: () => stopCount, startedStates }
+    stops: () => stopCount, startedStates, isolatedProbeBatches }
 }
 
 test('mount, health, imports, edits, real-exit test, activation, rollback and restart', async t => {
@@ -394,7 +405,7 @@ test('disabling the proxy preserves configuration and queues edits without start
   setProbeResult(() => { probeCalls++ })
   await service.checkGuard()
   assert.equal(probeCalls, 0)
-  for (const path of ['nodes/probe', 'proxy/test-active', 'xray/restart']) {
+  for (const path of ['proxy/test-active', 'xray/restart']) {
     const [status, data] = await api(path, 'POST', {})
     assert.equal(status, 409)
     assert.equal(data.error.code, 'PROXY_DISABLED')
@@ -417,6 +428,70 @@ test('disabling the proxy preserves configuration and queues edits without start
   assert.equal(enabled.activeNodeId, previous.id)
   assert.deepEqual(startedStates[0].routing.domains, ['edited.example.com'])
   assert.equal(startedStates[0].nodes.find(node => node.id === ai.id).name, '已编辑 AI 节点')
+})
+
+test('disabled business proxy supports isolated node probes and choosing a measured winner', { timeout: 8_000 }, async t => {
+  const isolatedEntered = Promise.withResolvers()
+  const allowIsolated = Promise.withResolvers()
+  const { api, directory, applies, startedStates, isolatedProbeBatches, setProbeResult } = await setup(t, {
+    beforeIsolatedProbe: () => { isolatedEntered.resolve(); return allowIsolated.promise },
+  })
+  t.after(allowIsolated.resolve)
+  for (const name of ['常规节点', '测速最快节点']) {
+    assert.equal((await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'unused.example.com') }))[0], 200)
+  }
+  const [, { nodes: [first, fastest] }] = await api('nodes')
+  const before = applies()
+  assert.equal((await api('proxy', 'PATCH', { enabled: false }))[0], 200)
+  assert.equal((await api('nodes/probe', 'POST', { target: 'https://127.0.0.1' }))[0], 400)
+  assert.equal(isolatedProbeBatches.length, 0)
+  const [entryCode, entryError] = await api('proxy/test-active', 'POST', { target: 'github' })
+  assert.equal(entryCode, 409)
+  assert.equal(entryError.error.code, 'PROXY_DISABLED')
+  setProbeResult((node, target) => ({ nodeId: node.id, status: 'ok',
+    statusCode: target === 'openai' ? 401 : 200, latencyMs: node.id === fastest.id ? 30 : 60 }))
+
+  const single = api('nodes/probe', 'POST', { target: 'github', ids: [first.id] })
+  await Promise.race([
+    isolatedEntered.promise,
+    single.then(([code]) => { if (!isolatedProbeBatches.length) assert.fail('isolated probe not entered, HTTP ' + code) }),
+  ])
+  try {
+    const [code, response] = await api('nodes/probe', 'POST', { target: 'github' })
+    assert.equal(code, 409)
+    assert.equal(response.error.code, 'CONFLICT')
+    assert.equal(isolatedProbeBatches.length, 1)
+  } finally {
+    allowIsolated.resolve()
+  }
+  const [singleCode, singleResult] = await single
+  assert.equal(singleCode, 200)
+  assert.equal(singleResult.target, 'github')
+  assert.deepEqual(singleResult.results.map(result => [result.nodeId, result.statusCode]), [[first.id, 200]])
+  assert.doesNotMatch(JSON.stringify(singleResult), /isolated-synthetic-credential/)
+
+  const [allCode, allResults] = await api('nodes/probe', 'POST', {})
+  assert.equal(allCode, 200)
+  assert.equal(allResults.target, 'openai')
+  assert.deepEqual(allResults.results.map(result => [result.nodeId, result.statusCode]), [[first.id, 401], [fastest.id, 401]])
+  assert.deepEqual(isolatedProbeBatches, [[first.id], [first.id, fastest.id]])
+  const [, { nodes }] = await api('nodes')
+  assert.equal(nodes[0].probes.github.statusCode, 200)
+  assert.equal(nodes[0].probe.statusCode, 401)
+  assert.equal(nodes[1].probes.github, undefined)
+  assert.equal(nodes[1].probe.statusCode, 401)
+
+  const [pickCode, picked] = await api('nodes/activate-fastest', 'POST', { target: 'openai', probeFirst: true })
+  assert.equal(pickCode, 200)
+  assert.equal(picked.activeNodeId, fastest.id)
+  assert.equal(picked.proxyEnabled, false)
+  assert.equal(picked.running, false)
+  assert.equal(isolatedProbeBatches.length, 2)
+  assert.equal(applies(), before)
+  assert.deepEqual(startedStates, [])
+  const saved = createStore(directory, { managementPort: 3092 }).initial
+  assert.equal(saved.proxyEnabled, false)
+  assert.equal(saved.activeNodeId, fastest.id)
 })
 
 test('failed enabling keeps the proxy disabled and keeps diagnostics private', async t => {

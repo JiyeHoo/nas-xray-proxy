@@ -60,7 +60,9 @@ function traceDetails(body, truncated) {
   }
 }
 
-function probe(port, authorization, target, { timeoutMs = 8000, establishTls = connectTls }) {
+function probe(port, authorization, target, { timeoutMs = 8000, establishTls = connectTls, signal }) {
+  const cancelled = { status: 'error', reason: '测速已取消' }
+  if (signal?.aborted) return Promise.resolve({ ...cancelled, latencyMs: 0 })
   const started = performance.now()
   if (!validPort(port)) return Promise.resolve({ status: 'error', latencyMs: 0, reason: '代理未就绪' })
   return new Promise(resolve => {
@@ -71,11 +73,14 @@ function probe(port, authorization, target, { timeoutMs = 8000, establishTls = c
     let responseResult
     let settled = false
     const timeout = setTimeout(() => finish(responseResult || { status: 'error', reason: '请求超时' }), timeoutMs)
+    const abort = () => finish(cancelled)
+    signal?.addEventListener('abort', abort, { once: true })
 
     function finish(result) {
       if (settled) return
       settled = true
       clearTimeout(timeout)
+      signal?.removeEventListener('abort', abort)
       originRequest?.destroy()
       secure?.destroy()
       socket?.destroy()

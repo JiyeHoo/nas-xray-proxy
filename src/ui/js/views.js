@@ -70,6 +70,7 @@ export function navView(current, count, mobile = false) {
 
 export function proxyIsEnabled(status) { return status?.proxyEnabled !== false }
 export function proxyIsOnline(status) { return proxyIsEnabled(status) && status?.running === true }
+export function canProbeNodes(status) { return proxyIsOnline(status) || status?.proxyEnabled === false }
 
 export function brandView(status) {
   const version = status?.version ? String(status.version).replace(/^Xray\s+/i,'') : ''
@@ -218,15 +219,19 @@ function entranceTest(model) {
   const online = proxyIsOnline(status)
   const exit = status.activeProbes?.[model.probeTarget] ?? (model.probeTarget === 'openai' ? status.activeProbe : null)
   const detected = describeProbe(exit)
+  const hint = proxyIsEnabled(status)
+    ? `NAS 容器通过本机入口，按当前分流规则访问所选站点。${routing.mode === 'domains' ? '请选择已配置为走节点的站点。' : ''}`
+    : '先开启代理服务，再测试当前入口。'
   return `<div class="btn-group">${targetSelector(model,'overview-target')}
     ${button('测试当前入口','probe-active',{kind:'sm soft',disabled:!online})}</div>
-    <p class="hint">NAS 容器通过本机入口，按当前分流规则访问所选站点。${routing.mode === 'domains' ? '请选择已配置为走节点的站点。' : ''}</p>
+    <p class="hint">${hint}</p>
     ${online && exit ? `<p class="hint">${escape([targetLabel(model),detected.text,exit.statusCode && 'HTTP '+exit.statusCode,describeProbeRoute(exit.route)].filter(Boolean).join(' · '))}</p>` : ''}`
 }
 
 function mainOutletView(model) {
   const {status, routing, nodes} = model
   const online = proxyIsOnline(status)
+  const canProbe = canProbeNodes(status)
   const main = nodes.find(node => node.id === status.activeNodeId)
   const name = status.activeNodeName || main?.name
   const aiReady = supportsAi(routing.mode) && routing.aiPolicyEnabled && routing.aiGroups?.length &&
@@ -244,9 +249,9 @@ function mainOutletView(model) {
   if (!status.activeNodeId) return `<article class="kpi main-pending">
     <div class="kpi-top"><span>默认代理出口</span>${pill('待选择','warn')}</div>
     <div class="kpi-main">还未选择主节点</div>
-    <p class="kpi-sub">${unselected[routing.mode] || ''}${online && aiReady ? '已配置的 AI 专口仍按规则使用。' : ''}${nodes.length && online ? '可先测速，再点选可用节点。' : ''}</p>
+    <p class="kpi-sub">${proxyIsEnabled(status) ? unselected[routing.mode] : '代理入口已关闭。'}${online && aiReady ? '已配置的 AI 专口仍按规则使用。' : ''}${nodes.length && canProbe ? '可先测速，再点选可用节点。' : ''}</p>
     <div class="btn-group">${nodes.length
-      ? button(online ? '去测速选节点' : '去选择节点','go-nodes',{kind:'sm brand',glyph:'arrow'})
+      ? button(canProbe ? '去测速选节点' : '去选择节点','go-nodes',{kind:'sm brand',glyph:'arrow'})
       : button('去导入节点','go-subscriptions',{kind:'sm brand',glyph:'arrow'})}</div>
   </article>`
   const location = main?.probes?.cloudflare?.exitIpMasked || main?.lastExitIpMasked
@@ -256,7 +261,7 @@ function mainOutletView(model) {
       ${main ? ' · ' + escape(protocolLabels[main.protocol] || main.protocol) : ''}
       ${online && location ? ` · <code>${escape(location)}</code>` : ''}</div>
     ${entranceTest(model)}
-    <div class="btn-group">${button('选最快节点','pick-fastest',{kind:'sm ghost',glyph:'spark',disabled:!online || !nodes.length})}
+    <div class="btn-group">${button('选最快节点','pick-fastest',{kind:'sm ghost',glyph:'spark',disabled:!canProbe || !nodes.length})}
       ${button('切回上一节点','rollback',{kind:'sm ghost',glyph:'undo',disabled:!status.previousNodeId})}</div>
   </article>`
 }
@@ -335,7 +340,7 @@ function nodeCard(node, model) {
         ${node.retained ? pill('订阅已移除','warn') : ''}</div>
         <div class="btn-group">
           ${button(ai ? 'AI 专口' : '设为 AI', 'set-ai', {kind:'sm ghost',id:node.id,disabled:!supportsAi(model.routing.mode) || (ai && model.routing.aiPolicyEnabled),label:'设为 AI 专口 ' + node.name})}
-          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,disabled:!proxyIsOnline(model.status),label:'测速 ' + node.name})}
+          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,disabled:!canProbeNodes(model.status),label:'测速 ' + node.name})}
           ${button('', 'edit-node', {kind:'sm icon ghost',glyph:'edit',id:node.id,label:'编辑 ' + node.name})}
           ${button('', 'delete-node', {kind:'sm icon ghost',glyph:'trash',id:node.id,disabled:main,label:'删除 ' + node.name})}
         </div>
@@ -371,7 +376,8 @@ export function cardsView(model) {
 
 export function nodesView(model) {
   const count = model.nodes.filter(node => probeFor(node,model.probeTarget)?.status === 'ok').length
-  const online = proxyIsOnline(model.status)
+  const canProbe = canProbeNodes(model.status)
+  const enabled = proxyIsEnabled(model.status)
   return `<div class="stack"><section class="node-toolbar" aria-label="节点筛选">
     <div class="toolbar-left"><label class="sr-only" for="node-search">搜索节点</label>
       <input type="search" class="search-input node-search" id="node-search" value="${escape(model.nodeQuery)}" placeholder="搜索节点名、地区或协议…">
@@ -380,15 +386,15 @@ export function nodesView(model) {
         ${option('latency','延迟优先',model.nodeSort)}${option('name','名称排序',model.nodeSort)}${option('default','默认顺序',model.nodeSort)}
       </select></label>
     </div>
-    <div class="btn-group">${button('全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!online || !model.nodes.length})}
-      ${button('选最快可用','pick-fastest',{kind:'sm brand',glyph:'spark',disabled:!online || !model.nodes.length})}
+    <div class="btn-group">${button('全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!canProbe || !model.nodes.length})}
+      ${button('选最快可用','pick-fastest',{kind:'sm brand',glyph:'spark',disabled:!canProbe || !model.nodes.length})}
       ${button('清理不可达','prune',{kind:'sm danger',disabled:!model.nodes.length})}
     </div>
     <div class="toolbar filter-row"><div class="filter-actions" aria-label="按测速结果筛选">${Object.entries(statusFilters).map(([value,label]) =>
       `<button type="button" class="btn sm ghost" data-action="filter-nodes" data-id="${value}" aria-pressed="${model.nodeStatus === value}">${label}</button>`).join('')}</div>
-      <small class="hint">${model.nodes.length} 个节点 · ${online ? `${count} 个可访问 ${escape(targetLabel(model))}` : '测速已暂停，列表显示已有结果'}</small></div>
+      <small class="hint">${model.nodes.length} 个节点 · ${canProbe ? `${count} 个可访问 ${escape(targetLabel(model))}` : '测速暂不可用，列表显示已有结果'}</small></div>
     <div class="probe-guide"><p>节点测速由 NAS 容器分别通过各候选节点访问所选站点，可在选择主出口前完成。</p>
-      <p>总览的「测试当前入口」由 NAS 容器按当前分流规则访问所选站点。</p></div></section>
+      <p>${enabled ? '总览的「测试当前入口」由 NAS 容器按当前分流规则访问所选站点。' : '关闭代理服务时，NAS 会使用临时通道测速，HTTP 和 SOCKS5 入口保持关闭。'}</p></div></section>
     <div class="node-grid" id="node-grid">${cardsView(model)}</div></div>`
 }
 

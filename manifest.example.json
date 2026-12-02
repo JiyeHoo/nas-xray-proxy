@@ -15,13 +15,44 @@
     "分别选择主出口和 AI 服务出口，实时查看速率、累计流量及节点延迟",
     "支持订阅配额、定时刷新和可选自动故障转移"
   ],
-  "firstUseHint": "确认顶栏代理服务已开启，在「代理节点」从 NAS 容器测速并选主出口，再到总览测试当前入口。AI 专用出口可按需启用。",
+  "firstUseHint": "在「代理节点」从 NAS 容器测速并选主出口。代理关闭时也能测速。开启代理后可到总览测试当前入口。",
   "supportedArch": [
     "arm64",
     "x64"
   ],
-  "defaultVersion": "2.0.2",
+  "defaultVersion": "2.0.3",
   "versions": [
+    {
+      "version": "2.0.3",
+      "strategies": [
+        {
+          "type": "single-binary",
+          "arch": [
+            "arm64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.3/xray-proxy-v2.0.3-linux-arm64.tar.gz",
+          "sha256": "97f419b756189267776ddc0a43d9cc3379eb0e40bce5f3110381f6864fdbba01"
+        },
+        {
+          "type": "single-binary",
+          "arch": [
+            "x64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.3/xray-proxy-v2.0.3-linux-x64.tar.gz",
+          "sha256": "7ec7e2a6d42f1e66cff95ad2257517fa8a0ea41181e447e393e3f6d487ac21f4"
+        }
+      ]
+    },
     {
       "version": "2.0.2",
       "strategies": [

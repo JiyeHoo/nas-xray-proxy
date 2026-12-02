@@ -25,10 +25,14 @@ process.on('disconnect', stop)
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)
 
-process.on('message', ({ binary, path }) => {
+process.on('message', ({ binary, path, config }) => {
   if (started || stopping) return
   started = true
-  child = spawn(binary, ['run', '-c', path], { stdio: 'ignore' })
+  child = spawn(binary, ['run', '-c', path], { stdio: config === undefined ? 'ignore' : ['pipe', 'ignore', 'ignore'] })
+  if (child.stdin) {
+    child.stdin.on('error', () => {})
+    child.stdin.end(config)
+  }
   child.once('spawn', () => send('spawned'))
   child.once('error', () => send('failed'))
   child.once('close', code => {

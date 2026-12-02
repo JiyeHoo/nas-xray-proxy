@@ -70,6 +70,20 @@ test('probes authenticated nodes in batches of five and preserves result order',
   assert.ok(results.every(result => result.latencyMs >= 0))
 })
 
+test('cancels active and queued node probes when the temporary session ends', async t => {
+  const controller = new AbortController()
+  const nodes = Array.from({ length: 12 }, (_, pos) => ({ id: 'cancel' + pos }))
+  let connections = 0
+  const port = await mockProxy(t, () => {
+    connections++
+    if (connections === 5) controller.abort()
+  })
+  const results = await probeNodes(nodes, { host, port, secret }, { signal: controller.signal })
+  assert.equal(connections, 5)
+  assert.equal(results.length, nodes.length)
+  assert.ok(results.every(result => result.status === 'error' && result.reason === '测速已取消'))
+})
+
 test('routes the active test through the public proxy with no credentials and handles timeout or rejection', async t => {
   const port = await mockProxy(t, (request, socket) => {
     assert.equal(request.headers['proxy-authorization'], undefined)

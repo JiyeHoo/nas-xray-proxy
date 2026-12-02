@@ -287,14 +287,13 @@ export function createService({ store, manager, managementPort, loadSubscription
     })
   }
   function probeOperation(action) {
-    requireProxyEnabled()
+    if (closing) throw new AppError(503, 'APP_STOPPING', '应用正在停止。')
     if (outstanding) throw conflict('已有一次连通性检测正在运行。')
     outstanding = true
     return Promise.resolve().then(action).finally(() => { outstanding = false })
   }
-  async function measure(selected, target) {
+  async function throughRunningProxy(selected, target) {
     requireProxyEnabled()
-    if (!selected.length) return []
     const endpoint = manager.probeEndpoint()
     if (!endpoint) throw new AppError(503, 'PROBE_UNAVAILABLE', '内核未就绪，无法检测节点。')
     const detected = await probeCandidates(selected, endpoint, { target })
@@ -303,6 +302,16 @@ export function createService({ store, manager, managementPort, loadSubscription
     if (latest?.port !== endpoint.port || latest.secret !== endpoint.secret) {
       throw conflict('测速期间内核已重载，请重新检测节点。')
     }
+    return detected
+  }
+  async function measure(selected, target, { userRequested = false } = {}) {
+    if (!selected.length) return []
+    if (changingProxy) throw new AppError(409, 'PROXY_TRANSITION', '代理服务正在切换，请稍后重试。')
+    const { proxyPort, socksPort } = state.routing
+    const detected = userRequested && !proxyEnabled()
+      ? await manager.withProbeEndpoint(selected, (endpoint, signal) => probeCandidates(selected, endpoint, { target, signal }),
+        { excludePorts: [proxyPort, socksPort] })
+      : await throughRunningProxy(selected, target)
     const checkedAt = new Date(now()).toISOString()
     return detected.map(item => {
       const result = snapshotProbe(item)
@@ -318,7 +327,7 @@ export function createService({ store, manager, managementPort, loadSubscription
     if (!Array.isArray(ids) || ids.length > maxNodes || ids.some(id => !isId(id))) throw invalid('请选择有效节点。')
     return probeOperation(async () => {
       const selected = ids.length ? [...new Set(ids)].map(getNode) : state.nodes
-      return { target, results: await measure(selected, target) }
+      return { target, results: await measure(selected, target, { userRequested: true }) }
     })
   }
   function recentResult(id, target) {
@@ -367,6 +376,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
   function testActive(body = {}) {
     const target = resolveProbeTarget(body.target)
+    requireProxyEnabled()
     return probeOperation(async () => {
       const started = state
       const { mode, proxyPort } = started.routing
@@ -614,5 +624,5 @@ export function createService({ store, manager, managementPort, loadSubscription
     routing: () => state.routing, updateRouting, switchMode, testRoute, traffic, guard, patchGuard, checkGuard,
     startGuard: () => scheduler.start(), restart,
     logs: () => [...(manager.logs?.() ?? []), ...actions].sort().slice(-100),
-    async close() { await scheduler.close(); closing = true; await pending } }
+    async close() { closing = true; await scheduler.close(); await pending } }
 }

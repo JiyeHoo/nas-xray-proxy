@@ -7,13 +7,14 @@ import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { assertProxyPorts, availableInternalPort, compileXray, evaluateDomainRule, loopback } from './compiler.mjs'
+import { assertProxyPorts, availableInternalPort, compileProbeXray, compileXray, evaluateDomainRule, loopback } from './compiler.mjs'
 import { loadGeoMatcher } from './geo.mjs'
 import { createTrafficSampler, trafficSnapshot } from './stats.mjs'
 
 const runFile = promisify(execFile)
 const worker = fileURLToPath(new URL('./worker.mjs', import.meta.url))
 const timeouts = { preflight: 5000, ready: 5000, stop: 3000 }
+const probeSessionTimeout = 120_000
 
 function problem(status, code, message) {
   return Object.assign(new Error(message), { status, statusCode: status, code })
@@ -93,6 +94,8 @@ export function createXrayManager({ binary, home, managementPort }) {
   catch { /* Preflight reports an unavailable binary if it cannot run. */ }
   const log = []
   let record = null
+  let probeSession
+  let closing = false
   let version = null
   let geoMatcher
   let tail = Promise.resolve()
@@ -144,19 +147,20 @@ export function createXrayManager({ binary, home, managementPort }) {
     }
   }
 
-  async function terminate() {
-    const current = record
+  function terminateWorker(current) {
     if (!current) return
-    current.stopping = true
+    if (current.stopping) return current.stopping
     current.ready = false
     signal(current.child, 'SIGTERM')
     const timer = setTimeout(() => signal(current.child, 'SIGKILL'), timeouts.stop)
-    try {
-      await current.closed
-    } finally {
-      clearTimeout(timer)
-      if (record === current) record = null
-    }
+    current.stopping = current.closed.finally(() => clearTimeout(timer))
+    return current.stopping
+  }
+
+  async function terminate() {
+    const current = record
+    await terminateWorker(current)
+    if (record === current) record = null
   }
 
   async function checkPorts(state, verifyAvailable) {
@@ -211,16 +215,11 @@ export function createXrayManager({ binary, home, managementPort }) {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const path = await writeCandidate(directory, config)
     try {
-      await runFile(command, ['run', '-test', '-c', path], {
-        env, cwd: directory, timeout: timeouts.preflight, maxBuffer: 128 * 1024, killSignal: 'SIGKILL',
-      })
+      await preflight(path)
     } catch (error) {
       await rm(path, { force: true })
       addLog('Xray 配置校验失败')
-      if (error.code === 'ENOENT' || error.code === 'EACCES') {
-        throw problem(503, 'XRAY_BINARY_UNAVAILABLE', '无法执行随应用安装的 Xray 内核')
-      }
-      throw problem(422, 'XRAY_CONFIG_REJECTED', error.killed ? 'Xray 配置校验超时' : 'Xray 内核拒绝候选配置')
+      throw error
     }
     if (verifyAvailable && version === null) {
       try {
@@ -233,17 +232,31 @@ export function createXrayManager({ binary, home, managementPort }) {
     return { path, ports, endpoint, statsPort }
   }
 
-  async function activate(prepared) {
-    await terminate()
-    await rename(prepared.path, configPath)
-    await flushDirectory(dirname(configPath))
+  async function preflight(path, source, signal) {
+    try {
+      const execution = runFile(command, ['run', '-test', '-c', path], {
+        env, cwd: directory, signal, timeout: timeouts.preflight, maxBuffer: 128 * 1024, killSignal: 'SIGKILL',
+      })
+      if (source !== undefined) {
+        execution.child.stdin.on('error', () => {})
+        execution.child.stdin.end(source)
+      }
+      await execution
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      if (error.code === 'ENOENT' || error.code === 'EACCES') {
+        throw problem(503, 'XRAY_BINARY_UNAVAILABLE', '无法执行随应用安装的 Xray 内核')
+      }
+      throw problem(422, 'XRAY_CONFIG_REJECTED', error.killed ? 'Xray 配置校验超时' : 'Xray 内核拒绝候选配置')
+    }
+  }
+
+  function launch(ports, { path, config }) {
     const child = fork(worker, [], {
       detached: true, cwd: directory, env, execArgv: [],
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     })
-    const current = { child, ports: prepared.ports, endpoint: prepared.endpoint,
-      traffic: createTrafficSampler({ command, port: prepared.statsPort, env, cwd: directory }) }
-    record = current
+    const current = { child, ports }
     current.closed = new Promise(resolve => child.once('close', resolve))
     child.on('message', event => {
       if (event === 'spawned') current.spawned = true
@@ -259,25 +272,44 @@ export function createXrayManager({ binary, home, managementPort }) {
           if (error.code !== 'ESRCH') addLog('独立 Xray 进程组清理失败')
         }
       }
-      if (current.ready && !current.stopping) addLog('独立 Xray 进程已退出')
+      if (current === record && current.ready && !current.stopping) addLog('独立 Xray 进程已退出')
       current.ready = false
     })
-    child.send({ binary: command, path: configPath }, error => {
+    child.send({ binary: command, path, config }, error => {
       if (error) current.failed = true
     })
+    return current
+  }
 
+  async function awaitReady(current, signal) {
+    const { child } = current
     const deadline = Date.now() + timeouts.ready
     while (Date.now() < deadline && !current.failed && child.exitCode === null && child.signalCode === null) {
+      signal?.throwIfAborted()
       if (running(current) && (await Promise.all(current.ports.map(canConnect))).every(Boolean)) {
         await delay(80)
-        if (running(current)) {
-          current.ready = true
-          current.startedAt = Date.now()
-          addLog('独立 Xray 已启动，HTTP 端口 ' + current.ports[0])
-          return
-        }
+        signal?.throwIfAborted()
+        if (running(current)) return true
       }
       await delay(40)
+    }
+    signal?.throwIfAborted()
+    return false
+  }
+
+  async function activate(prepared) {
+    await terminate()
+    await rename(prepared.path, configPath)
+    await flushDirectory(dirname(configPath))
+    const current = launch(prepared.ports, { path: configPath })
+    current.endpoint = prepared.endpoint
+    current.traffic = createTrafficSampler({ command, port: prepared.statsPort, env, cwd: directory })
+    record = current
+    if (await awaitReady(current)) {
+      current.ready = true
+      current.startedAt = Date.now()
+      addLog('独立 Xray 已启动，HTTP 端口 ' + current.ports[0])
+      return
     }
     await terminate()
     addLog('独立 Xray 未通过就绪检查')
@@ -351,5 +383,77 @@ export function createXrayManager({ binary, home, managementPort }) {
     return status().running && record.endpoint ? { ...record.endpoint } : null
   }
 
-  return { start, validate, apply, restart, stop, status, probeEndpoint, traffic, trafficStatus, evaluateDomainRule: testRouting, logs: () => [...log] }
+  function withProbeEndpoint(nodes, callback, { excludePorts = [] } = {}) {
+    if (closing) throw problem(503, 'PROBE_UNAVAILABLE', '应用正在停止。')
+    if (probeSession) throw problem(409, 'PROBE_IN_PROGRESS', '已有一次连通性检测正在运行。')
+    const session = new AbortController()
+    const { signal } = session
+    const ended = problem(503, 'PROBE_UNAVAILABLE', '单次节点测速已结束。')
+    const timeout = setTimeout(() => session.abort(ended), probeSessionTimeout)
+    let current
+
+    async function runProbe() {
+      try {
+        const excluded = [...excludePorts, managementPort]
+        let port
+        do { port = await availablePort(0) } while (!availableInternalPort(port, excluded))
+        signal.throwIfAborted()
+        const endpoint = { host: loopback, port, secret: randomBytes(32).toString('base64url') }
+        let config
+        try {
+          config = JSON.stringify(compileProbeXray(nodes, { probePort: port, probeSecret: endpoint.secret, excludePorts: excluded }))
+        } catch (error) {
+          throw problem(422, 'XRAY_INVALID_CONFIG', error.message)
+        }
+        await preflight('stdin:', config, signal)
+        signal.throwIfAborted()
+        current = launch([port], { path: 'stdin:', config })
+        if (!await awaitReady(current, signal)) throw ended
+
+        const disconnected = () => session.abort(ended)
+        let interrupt
+        current.child.once('exit', disconnected)
+        current.child.once('error', disconnected)
+        try {
+          const interrupted = new Promise((_, reject) => {
+            interrupt = () => reject(signal.reason)
+            signal.addEventListener('abort', interrupt, { once: true })
+          })
+          signal.throwIfAborted()
+          const result = await Promise.race([
+            Promise.resolve().then(() => callback(endpoint, signal)),
+            interrupted,
+          ])
+          signal.throwIfAborted()
+          if (!running(current)) {
+            session.abort(ended)
+            throw ended
+          }
+          return result
+        } finally {
+          signal.removeEventListener('abort', interrupt)
+          current.child.removeListener('exit', disconnected)
+          current.child.removeListener('error', disconnected)
+        }
+      } finally {
+        clearTimeout(timeout)
+        try { await terminateWorker(current) }
+        finally { probeSession = undefined }
+      }
+    }
+
+    const result = runProbe()
+    probeSession = { result, cancel: () => session.abort(ended) }
+    return result
+  }
+
+  async function close() {
+    closing = true
+    const session = probeSession
+    session?.cancel()
+    await Promise.all([stop(), session?.result.catch(() => {})])
+  }
+
+  return { start, validate, apply, restart, stop, close, status, probeEndpoint, withProbeEndpoint,
+    traffic, trafficStatus, evaluateDomainRule: testRouting, logs: () => [...log] }
 }
