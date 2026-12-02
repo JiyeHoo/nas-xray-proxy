@@ -75,6 +75,7 @@ function apiRoutes(service) {
     ['GET', /^traffic$/, () => service.traffic()],
     ['GET', /^nodes$/, () => ({ nodes: service.nodes() })],
     ['POST', /^nodes\/import$/, data => service.importNodes(data)],
+    ['POST', /^nodes\/latency$/, data => service.latency(data)],
     ['POST', /^nodes\/probe$/, data => service.probe(data)],
     ['POST', /^nodes\/activate-fastest$/, data => service.activateFastest(data)],
     ['POST', /^nodes\/prune-dead$/, data => service.pruneDead(data)],

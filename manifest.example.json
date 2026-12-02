@@ -12,16 +12,47 @@
   "highlights": [
     "顶栏一键开启或关闭代理，重新开启时恢复已保存的节点、分流模式和端口",
     "一键切换全局代理、绕过中国大陆、按域名分流或直连，可模拟规则命中",
-    "分别选择主出口和 AI 服务出口，实时查看速率、累计流量及节点延迟",
+    "分别测量 NAS 到节点的连接延迟和经节点到指定站点的连通性，支持 Cloudflare、GitHub 和 OpenAI",
     "支持订阅配额、定时刷新和可选自动故障转移"
   ],
-  "firstUseHint": "在「代理节点」从 NAS 容器测速并选主出口。代理关闭时也能测速。开启代理后可到总览测试当前入口。",
+  "firstUseHint": "在「代理节点」测 NAS 到节点的连接延迟。可另选 Cloudflare、GitHub 或 OpenAI 检测站点连通性。选好节点并开启代理后，可在总览测试当前入口。",
   "supportedArch": [
     "arm64",
     "x64"
   ],
-  "defaultVersion": "2.0.3",
+  "defaultVersion": "2.0.4",
   "versions": [
+    {
+      "version": "2.0.4",
+      "strategies": [
+        {
+          "type": "single-binary",
+          "arch": [
+            "arm64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.4/xray-proxy-v2.0.4-linux-arm64.tar.gz",
+          "sha256": "b0080ed1c9a726cbd49815d8ebbdb41b6673519a5ce4ed5376b3fe23cf7626cb"
+        },
+        {
+          "type": "single-binary",
+          "arch": [
+            "x64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v2.0.4/xray-proxy-v2.0.4-linux-x64.tar.gz",
+          "sha256": "8aa05b3095f1825ce58249d3798321d5a553ebb6495a4c5bce535b6c1fbedf23"
+        }
+      ]
+    },
     {
       "version": "2.0.3",
       "strategies": [

@@ -4,6 +4,7 @@ import { defaultGuard, isId, isObject, maxNodes, maxSubscriptions, validateGuard
 import { publicAddress, publicName } from './redact.mjs'
 import { parseUriList, parseXrayJson, parseManual, fetchSubscription, validateSubscriptionUrl, outboundToFields } from './parsers/index.mjs'
 import { probeNodes, probeActive } from './xray/prober.mjs'
+import { measureNodeLatency } from './xray/node-latency.mjs'
 import { evaluateDomainRule } from './xray/compiler.mjs'
 import { createGuardScheduler, subscriptionNeedsRefresh } from './xray/guard.mjs'
 import { probeTargets, resolveProbeTarget } from './xray/probe-targets.mjs'
@@ -46,6 +47,7 @@ function namedNodes(parsed, subscriptionId = null) {
 
 const listedProbeTargets = Object.values(probeTargets).map(({ id, label }) => ({ id, label }))
 const probeFreshnessMs = 15 * 60_000
+const latencyErrors = new Set(['连接超时', '节点服务地址无法解析', '无法连接节点端口', '节点服务地址或端口无效'])
 const refreshHours = [0, 12, 24, 168]
 
 function snapshotProbe(result) {
@@ -64,7 +66,7 @@ function snapshotProbe(result) {
 }
 
 export function createService({ store, manager, managementPort, loadSubscription = fetchSubscription,
-  probeCandidates = probeNodes, probeCurrent = probeActive, now = Date.now }) {
+  probeCandidates = probeNodes, probeCurrent = probeActive, measureLatency = measureNodeLatency, now = Date.now }) {
   let state = store.initial
   let pending = Promise.resolve()
   let outstanding = false
@@ -72,6 +74,8 @@ export function createService({ store, manager, managementPort, loadSubscription
   let changingProxy = false
   const activeProbes = new Map()
   const results = new Map()
+  const latencies = new Map()
+  const latencyShutdown = new AbortController()
   const refreshes = new Map()
   const actions = []
   let guardTask
@@ -128,10 +132,15 @@ export function createService({ store, manager, managementPort, loadSubscription
       if (previous.activeNodeId !== candidate.activeNodeId ||
           JSON.stringify(previous.routing) !== JSON.stringify(candidate.routing) || selectedChanged) activeProbes.clear()
       for (const node of candidate.nodes) {
-        if (old.get(node.id) !== JSON.stringify(node.outbound)) results.delete(node.id)
+        if (old.get(node.id) === JSON.stringify(node.outbound)) continue
+        results.delete(node.id)
+        latencies.delete(node.id)
       }
-      for (const id of results.keys()) {
-        if (!candidate.nodes.some(node => node.id === id)) results.delete(id)
+      const ids = new Set(candidate.nodes.map(node => node.id))
+      for (const id of old.keys()) {
+        if (ids.has(id)) continue
+        results.delete(id)
+        latencies.delete(id)
       }
     }
     record(description)
@@ -227,7 +236,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       return { id: node.id, name: node.name, protocol: raw.protocol, port: raw.port,
         addressSummary: publicAddress(raw.address), fields, subscriptionId: node.subscriptionId,
         sourceName: state.subscriptions.find(sub => sub.id === node.subscriptionId)?.name ?? '手动',
-        retained: node.retained, probe: probes.openai ?? null, probes,
+        retained: node.retained, latency: latencies.get(node.id) ?? null, probe: probes.openai ?? null, probes,
         region: probes.cloudflare?.region ?? null, lastExitIpMasked: probes.cloudflare?.exitIpMasked ?? null }
     })
   }
@@ -288,9 +297,39 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
   function probeOperation(action) {
     if (closing) throw new AppError(503, 'APP_STOPPING', '应用正在停止。')
-    if (outstanding) throw conflict('已有一次连通性检测正在运行。')
+    if (outstanding) throw conflict('已有一次测速或连通性检测正在运行。')
     outstanding = true
     return Promise.resolve().then(action).finally(() => { outstanding = false })
+  }
+  function validateProbeIds(ids) {
+    if (!Array.isArray(ids) || ids.length > maxNodes || ids.some(id => !isId(id))) throw invalid('请选择有效节点。')
+  }
+  function selectedNodes(ids) {
+    return ids.length ? [...new Set(ids)].map(getNode) : state.nodes
+  }
+  function latency(body) {
+    if (Object.keys(body).some(key => key !== 'ids')) throw invalid('节点测速只接受已保存的节点标识。')
+    const { ids = [] } = body
+    validateProbeIds(ids)
+    return probeOperation(async () => {
+      const selected = selectedNodes(ids)
+      if (!selected.length) return { results: [] }
+      const measured = await measureLatency(selected, { signal: latencyShutdown.signal })
+      const checkedAt = new Date(now()).toISOString()
+      const current = new Map(state.nodes.map(node => [node.id, node]))
+      const original = new Map(selected.map(node => [node.id, node]))
+      const measurements = measured.map(item => {
+        const ok = item.status === 'ok' && Number.isFinite(item.latencyMs) && item.latencyMs >= 0
+        const reason = latencyErrors.has(item.reason) ? item.reason : '连接失败'
+        const result = { status: ok ? 'ok' : 'error', latencyMs: ok ? Math.round(item.latencyMs) : null,
+          reason: ok ? 'TCP 已连接' : reason }
+        if (original.has(item.nodeId) && current.get(item.nodeId) === original.get(item.nodeId)) {
+          latencies.set(item.nodeId, { ...result, checkedAt })
+        }
+        return { nodeId: item.nodeId, ...result }
+      })
+      return { results: measurements }
+    })
   }
   async function throughRunningProxy(selected, target) {
     requireProxyEnabled()
@@ -324,32 +363,34 @@ export function createService({ store, manager, managementPort, loadSubscription
   function probe(body) {
     const { id: target } = resolveProbeTarget(body.target)
     const ids = body.ids ?? []
-    if (!Array.isArray(ids) || ids.length > maxNodes || ids.some(id => !isId(id))) throw invalid('请选择有效节点。')
-    return probeOperation(async () => {
-      const selected = ids.length ? [...new Set(ids)].map(getNode) : state.nodes
-      return { target, results: await measure(selected, target, { userRequested: true }) }
-    })
+    validateProbeIds(ids)
+    return probeOperation(async () => ({ target, results: await measure(selectedNodes(ids), target, { userRequested: true }) }))
   }
-  function recentResult(id, target) {
-    const result = results.get(id)?.[target]
+  function recentResult(id, metric) {
+    const result = metric === 'latency' ? latencies.get(id) : results.get(id)?.[metric]
     return result && now() - Date.parse(result.checkedAt) <= probeFreshnessMs ? result : null
   }
-  function fastest(target, nodes = state.nodes) {
+  function fastest(metric, nodes = state.nodes) {
     let winner = null
     for (const { id } of nodes) {
-      const result = recentResult(id, target)
+      const result = recentResult(id, metric)
       if (result?.status !== 'ok' || !Number.isFinite(result.latencyMs) || result.latencyMs < 0) continue
       if (!winner || result.latencyMs < winner.latencyMs) winner = { id, latencyMs: result.latencyMs }
     }
     return winner
   }
   async function activateFastest(body) {
-    const { id: target } = resolveProbeTarget(body.target ?? 'cloudflare')
+    const { method = 'site' } = body
+    if (!['latency', 'site'].includes(method)) throw invalid('请选择有效的测速方式。')
+    const metric = method === 'latency' ? 'latency' : resolveProbeTarget(body.target ?? 'cloudflare').id
     if (body.probeFirst !== undefined && typeof body.probeFirst !== 'boolean') throw invalid('请选择是否先测速。')
-    if (body.probeFirst && !fastest(target)) await probe({ target })
+    if (body.probeFirst && !fastest(metric)) {
+      if (method === 'latency') await latency({})
+      else await probe({ target: metric })
+    }
     return serialize(() => {
-      const candidate = fastest(target)
-      if (!candidate) throw conflict('暂无可用的测速结果，请先检测节点或选择其他目标。')
+      const candidate = fastest(metric)
+      if (!candidate) throw conflict(method === 'latency' ? '暂无可用的节点延迟结果，请先测速。' : '暂无可用的站点检测结果，请先检测或选择其他站点。')
       return select(candidate.id)
     })
   }
@@ -386,7 +427,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       const aiRoute = decision.action === 'ai-proxy'
       if (!aiRoute && mode !== 'direct' && !started.activeNodeId) throw conflict('请先选择一个代理节点。')
       if (mode === 'domains' && !aiRoute && decision.action !== 'proxy') {
-        throw conflict('当前分流规则未将此目标交给选中的节点。可更换检测目标，或对节点单独测速。')
+        throw conflict('当前分流规则未将此目标交给选中的节点。可更换检测目标，或对节点执行站点连通性检测。')
       }
       if (!manager.status().running) throw new AppError(503, 'PROXY_UNAVAILABLE', '独立代理尚未就绪。')
       const checked = snapshotProbe(await probeCurrent(proxyPort, { target: target.id }))
@@ -620,9 +661,14 @@ export function createService({ store, manager, managementPort, loadSubscription
   }
 
   return { status, setProxyEnabled, nodes, importNodes, edit, remove, activate: id => serialize(() => select(id)), rollback,
-    probe, activateFastest, pruneDead, testActive, subscriptions, addSubscription, refreshSubscription, patchSubscription, removeSubscription,
+    latency, probe, activateFastest, pruneDead, testActive, subscriptions, addSubscription, refreshSubscription, patchSubscription, removeSubscription,
     routing: () => state.routing, updateRouting, switchMode, testRoute, traffic, guard, patchGuard, checkGuard,
     startGuard: () => scheduler.start(), restart,
     logs: () => [...(manager.logs?.() ?? []), ...actions].sort().slice(-100),
-    async close() { closing = true; await scheduler.close(); await pending } }
+    async close() {
+      closing = true
+      latencyShutdown.abort(new AppError(503, 'APP_STOPPING', '应用正在停止。'))
+      await scheduler.close()
+      await pending
+    } }
 }

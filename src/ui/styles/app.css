@@ -461,6 +461,7 @@ code { overflow-wrap: anywhere; }
 .nc-pick:disabled { opacity: 1; cursor: default; }
 .nc-name { min-width: 0; overflow-wrap: anywhere; }
 .nc-latency { flex: none; }
+.nc-reading { flex: none; display: grid; justify-items: end; gap: 1px; color: var(--text-muted); font-size: 10.5px; line-height: 1.15; }
 .nc-meta { min-width: 0; }
 .nc-meta > span { min-width: 0; overflow-wrap: anywhere; }
 .nc-foot { flex-wrap: wrap; min-height: 43px; }
@@ -543,6 +544,8 @@ dialog::backdrop { background: #04070dc7; }
   .mobile-brand { display: block; color: var(--text-muted); font-size: 10px; }
   .mode-switch { display: flex; order: 3; width: 100%; }
   .mode-btn { flex: 1; min-height: 44px; padding-inline: 3px; }
+  .node-test-mode .mode-switch { order: 0; width: auto; }
+  .node-test-mode .mode-btn { padding-inline: 9px; }
   .top-tools .btn.icon, .top-tools .top-copy { min-width: 44px; min-height: 44px; }
   .proxy-power { min-height: 44px; }
   .top-tools .top-copy, .top-tools .top-restart { display: none; }
@@ -559,6 +562,9 @@ dialog::backdrop { background: #04070dc7; }
 @media (max-width: 560px) {
   .node-grid { grid-template-columns: 1fr; }
   .node-toolbar { padding: 10px; }
+  .node-toolbar .toolbar-left { flex-basis: 100%; }
+  .node-toolbar .toolbar-left label { white-space: nowrap; }
+  .node-toolbar > .btn-group { flex-wrap: wrap; }
   .node-search { flex-basis: 100%; max-width: 100%; }
   .chart-box { height: 105px; }
   .nc-foot .btn.icon { width: 44px; }

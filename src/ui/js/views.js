@@ -71,6 +71,7 @@ export function navView(current, count, mobile = false) {
 export function proxyIsEnabled(status) { return status?.proxyEnabled !== false }
 export function proxyIsOnline(status) { return proxyIsEnabled(status) && status?.running === true }
 export function canProbeNodes(status) { return proxyIsOnline(status) || status?.proxyEnabled === false }
+export function canMeasureNodes(status, method) { return method === 'latency' ? Boolean(status) : canProbeNodes(status) }
 
 export function brandView(status) {
   const version = status?.version ? String(status.version).replace(/^Xray\s+/i,'') : ''
@@ -162,13 +163,15 @@ export function empty(glyph, title, detail, controls = '') {
     ${controls ? `<div class="btn-group">${controls}</div>` : ''}</div>`
 }
 
-function targetSelector(model, id) {
-  return `<label class="target-select">测速目标 <select class="sel" id="${id}" data-probe-target data-busy-lock>${model.probeTargets.map(target => option(target.id,target.label,model.probeTarget)).join('')}</select></label>`
+function targetSelector(model, id, entrance = false) {
+  const label = entrance ? '入口测试目标' : '目标站点'
+  const selected = entrance ? model.entryTarget : model.probeTarget
+  return `<label class="target-select">${label} <select class="sel" id="${id}" data-probe-target="${entrance ? 'entrance' : 'site'}" data-busy-lock>${model.probeTargets.map(target => option(target.id,target.label,selected)).join('')}</select></label>`
 }
 
-function activeProbeBadge(node, target) {
-  const {text,shade} = describeProbe(probeFor(node,target))
-  return pill([regionFor(node),text].filter(Boolean).join(' · '),shade)
+function probeBadge(result, label) {
+  const {text,shade} = describeProbe(result)
+  return pill(label + ' · ' + text,shade)
 }
 
 function endpointView(model) {
@@ -217,21 +220,21 @@ function routeTest(model) {
 function entranceTest(model) {
   const {status, routing} = model
   const online = proxyIsOnline(status)
-  const exit = status.activeProbes?.[model.probeTarget] ?? (model.probeTarget === 'openai' ? status.activeProbe : null)
+  const exit = status.activeProbes?.[model.entryTarget] ?? (model.entryTarget === 'openai' ? status.activeProbe : null)
   const detected = describeProbe(exit)
   const hint = proxyIsEnabled(status)
     ? `NAS 容器通过本机入口，按当前分流规则访问所选站点。${routing.mode === 'domains' ? '请选择已配置为走节点的站点。' : ''}`
     : '先开启代理服务，再测试当前入口。'
-  return `<div class="btn-group">${targetSelector(model,'overview-target')}
+  return `<div class="btn-group">${targetSelector(model,'overview-target',true)}
     ${button('测试当前入口','probe-active',{kind:'sm soft',disabled:!online})}</div>
     <p class="hint">${hint}</p>
-    ${online && exit ? `<p class="hint">${escape([targetLabel(model),detected.text,exit.statusCode && 'HTTP '+exit.statusCode,describeProbeRoute(exit.route)].filter(Boolean).join(' · '))}</p>` : ''}`
+    ${online && exit ? `<p class="hint">${escape([targetLabel(model,model.entryTarget),detected.text,exit.statusCode && 'HTTP '+exit.statusCode,describeProbeRoute(exit.route)].filter(Boolean).join(' · '))}</p>` : ''}`
 }
 
 function mainOutletView(model) {
   const {status, routing, nodes} = model
   const online = proxyIsOnline(status)
-  const canProbe = canProbeNodes(status)
+  const canProbe = canMeasureNodes(status,'latency')
   const main = nodes.find(node => node.id === status.activeNodeId)
   const name = status.activeNodeName || main?.name
   const aiReady = supportsAi(routing.mode) && routing.aiPolicyEnabled && routing.aiGroups?.length &&
@@ -255,7 +258,7 @@ function mainOutletView(model) {
       : button('去导入节点','go-subscriptions',{kind:'sm brand',glyph:'arrow'})}</div>
   </article>`
   const location = main?.probes?.cloudflare?.exitIpMasked || main?.lastExitIpMasked
-  return `<article class="kpi"><div class="kpi-top"><span>默认代理出口</span>${online ? activeProbeBadge(main,model.probeTarget) : pill('节点已保留')}</div>
+  return `<article class="kpi"><div class="kpi-top"><span>默认代理出口</span>${probeBadge(main?.latency,'NAS → 节点')}</div>
     <div class="kpi-main">${escape(name || '已选主节点')}</div>
     <div class="kpi-sub">${escape(routingModes[routing.mode]?.[0] || '')}
       ${main ? ' · ' + escape(protocolLabels[main.protocol] || main.protocol) : ''}
@@ -292,7 +295,7 @@ function aiOutletView(model) {
   }
   return `<article class="kpi ai"><div class="kpi-top"><span>AI 专用出口 · 可选</span>${pill(label,usable && supported && online ? 'purple' : 'off')}</div>
     <div class="kpi-main">${escape(title)}</div><p class="kpi-sub">${escape(detail)}</p>
-    ${usable && supported && online ? `<div class="pill-row">${activeProbeBadge(ai,'openai')}</div>` : ''}
+    ${usable && supported && online ? `<div class="pill-row">${probeBadge(probeFor(ai,'openai'),'节点 → OpenAI')}</div>` : ''}
     <div class="btn-group">${button('配置 AI 专口','go-routing',{kind:'sm soft'})}
       ${supported && routing.aiPolicyEnabled ? button('关闭专口','toggle-ai',{kind:'sm ghost'})
         : supported && ai && services ? button('启用专口','toggle-ai',{kind:'sm ghost'}) : ''}</div>
@@ -317,11 +320,17 @@ export function overviewView(model) {
 }
 
 const statusFilters = {all:'全部',ok:'可用',blocked:'受限',error:'失败'}
+const latencyFilters = {all:'全部',ok:'TCP 可达',error:'TCP 失败'}
+
+function measuredNode(node, model) {
+  return model.nodeMethod === 'site' ? probeFor(node,model.probeTarget) : node.latency
+}
 
 function nodeCard(node, model) {
   const main = node.id === model.status.activeNodeId
   const ai = node.id === model.routing.aiNodeId
-  const probe = probeFor(node,model.probeTarget)
+  const site = model.nodeMethod === 'site'
+  const probe = measuredNode(node,model)
   const {text,latency,shade} = describeProbe(probe)
   const region = regionFor(node)
   const tier = shade === 'err' ? 'bad' : shade === 'warn' ? 'warn' : Number.isFinite(latency)
@@ -332,7 +341,8 @@ function nodeCard(node, model) {
   return `<article class="node-card${main ? ' selected' : ''}${ai ? ' ai-pinned' : ''}">
       <button type="button" class="nc-pick" data-action="activate" data-id="${escape(node.id)}" aria-label="${escape(main ? '主出口 ' + node.name : '设为主出口 ' + node.name)}"${main ? ' disabled' : ''}>
         <span class="nc-top"><span class="nc-name">${region ? `<span class="nc-region mono">${escape(region)}</span>` : ''}${escape(node.name)}</span>
-        <span class="nc-latency ${latencyStyle}">${escape(text)}</span></span>${gauge(width,tier)}
+        <span class="nc-reading"><span>${site ? escape(targetLabel(model)) : 'TCP'}</span>
+          <span class="nc-latency ${latencyStyle}">${escape(text)}</span></span></span>${gauge(width,tier)}
       </button>
       <div class="nc-meta"><span class="mono">${escape(protocolLabels[node.protocol] || node.protocol || '—')}</span><span>${escape(node.sourceName || '手动')}</span></div>
       <div class="nc-foot"><div class="pill-row">
@@ -340,7 +350,7 @@ function nodeCard(node, model) {
         ${node.retained ? pill('订阅已移除','warn') : ''}</div>
         <div class="btn-group">
           ${button(ai ? 'AI 专口' : '设为 AI', 'set-ai', {kind:'sm ghost',id:node.id,disabled:!supportsAi(model.routing.mode) || (ai && model.routing.aiPolicyEnabled),label:'设为 AI 专口 ' + node.name})}
-          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,disabled:!canProbeNodes(model.status),label:'测速 ' + node.name})}
+          ${button('', 'probe-node', {kind:'sm icon ghost',glyph:'activity',id:node.id,disabled:!canMeasureNodes(model.status,model.nodeMethod),label:(site ? '检测站点 ' : '测速 ') + node.name})}
           ${button('', 'edit-node', {kind:'sm icon ghost',glyph:'edit',id:node.id,label:'编辑 ' + node.name})}
           ${button('', 'delete-node', {kind:'sm icon ghost',glyph:'trash',id:node.id,disabled:main,label:'删除 ' + node.name})}
         </div>
@@ -351,13 +361,13 @@ function nodeCard(node, model) {
 function visibleNodes(model) {
   const query = model.nodeQuery.trim().toLocaleLowerCase()
   let shown = model.nodes.filter(node => {
-    const status = probeFor(node,model.probeTarget)?.status
+    const status = measuredNode(node,model)?.status
     return (model.nodeStatus === 'all' || status === model.nodeStatus || (model.nodeStatus === 'error' && status === 'degraded')) &&
       [node.name,node.protocol,protocolLabels[node.protocol],regionFor(node)].some(value => String(value ?? '').toLocaleLowerCase().includes(query))
   })
   if (model.nodeSort === 'latency') {
     const latency = node => {
-      const result = probeFor(node,model.probeTarget)
+      const result = measuredNode(node,model)
       return result?.status === 'ok' && Number.isFinite(result.latencyMs) ? result.latencyMs : Infinity
     }
     shown.sort((a,b)=>latency(a)-latency(b))
@@ -370,31 +380,39 @@ export function cardsView(model) {
   const shown = visibleNodes(model)
   if (shown.length) return shown.map(node => nodeCard(node,model)).join('')
   return `<div class="card grid-full">${model.nodes.length
-    ? empty('nodes','没有匹配的节点','调整搜索条件或检测目标后重试。', button('清除筛选','reset-nodes',{kind:'sm soft'}))
+    ? empty('nodes','没有匹配的节点',model.nodeMethod === 'site' ? '调整搜索条件或检测目标后重试。' : '调整搜索或筛选条件后重试。', button('清除筛选','reset-nodes',{kind:'sm soft'}))
     : empty('nodes','还没有代理节点','可添加订阅，或从现有配置批量导入。',button('前往订阅与导入','go-subscriptions',{kind:'soft',glyph:'arrow'}))}</div>`
 }
 
 export function nodesView(model) {
-  const count = model.nodes.filter(node => probeFor(node,model.probeTarget)?.status === 'ok').length
-  const canProbe = canProbeNodes(model.status)
+  const site = model.nodeMethod === 'site'
+  const count = model.nodes.filter(node => measuredNode(node,model)?.status === 'ok').length
+  const canProbe = canMeasureNodes(model.status,model.nodeMethod)
   const enabled = proxyIsEnabled(model.status)
+  const metric = site ? '站点响应时间' : '节点延迟'
+  const available = site ? `${count} 个可访问 ${escape(targetLabel(model))}` : `${count} 个 TCP 可达`
   return `<div class="stack"><section class="node-toolbar" aria-label="节点筛选">
+    <div class="toolbar filter-row node-test-mode"><div class="mode-switch" role="group" aria-label="节点测试方式">
+      <button type="button" class="mode-btn" data-action="set-node-method" data-id="latency" aria-pressed="${!site}">节点测速</button>
+      <button type="button" class="mode-btn" data-action="set-node-method" data-id="site" aria-pressed="${site}">站点连通性检测</button>
+    </div><span class="hint">${metric}</span></div>
     <div class="toolbar-left"><label class="sr-only" for="node-search">搜索节点</label>
       <input type="search" class="search-input node-search" id="node-search" value="${escape(model.nodeQuery)}" placeholder="搜索节点名、地区或协议…">
-      ${targetSelector(model,'node-target')}
+      ${site ? targetSelector(model,'node-target') : ''}
       <label>排序 <select id="node-sort" class="sel">
-        ${option('latency','延迟优先',model.nodeSort)}${option('name','名称排序',model.nodeSort)}${option('default','默认顺序',model.nodeSort)}
+        ${option('latency',site ? '响应时间优先' : '节点延迟优先',model.nodeSort)}${option('name','名称排序',model.nodeSort)}${option('default','默认顺序',model.nodeSort)}
       </select></label>
     </div>
-    <div class="btn-group">${button('全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!canProbe || !model.nodes.length})}
+    <div class="btn-group">${button(site ? '检测全部节点' : '全部测速','probe-all',{kind:'sm soft',glyph:'activity',disabled:!canProbe || !model.nodes.length})}
       ${button('选最快可用','pick-fastest',{kind:'sm brand',glyph:'spark',disabled:!canProbe || !model.nodes.length})}
-      ${button('清理不可达','prune',{kind:'sm danger',disabled:!model.nodes.length})}
+      ${site ? button('清理不可达','prune',{kind:'sm danger',disabled:!model.nodes.length}) : ''}
     </div>
-    <div class="toolbar filter-row"><div class="filter-actions" aria-label="按测速结果筛选">${Object.entries(statusFilters).map(([value,label]) =>
+    <div class="toolbar filter-row"><div class="filter-actions" aria-label="按测试结果筛选">${Object.entries(site ? statusFilters : latencyFilters).map(([value,label]) =>
       `<button type="button" class="btn sm ghost" data-action="filter-nodes" data-id="${value}" aria-pressed="${model.nodeStatus === value}">${label}</button>`).join('')}</div>
-      <small class="hint">${model.nodes.length} 个节点 · ${canProbe ? `${count} 个可访问 ${escape(targetLabel(model))}` : '测速暂不可用，列表显示已有结果'}</small></div>
-    <div class="probe-guide"><p>节点测速由 NAS 容器分别通过各候选节点访问所选站点，可在选择主出口前完成。</p>
-      <p>${enabled ? '总览的「测试当前入口」由 NAS 容器按当前分流规则访问所选站点。' : '关闭代理服务时，NAS 会使用临时通道测速，HTTP 和 SOCKS5 入口保持关闭。'}</p></div></section>
+      <small class="hint">${model.nodes.length} 个节点 · ${canProbe ? available : '站点检测暂不可用，列表显示已有结果'}</small></div>
+    <div class="probe-guide">${site
+      ? `<p>NAS 容器分别经各节点访问所选站点，可在选择主出口前检测。${enabled ? '' : '代理关闭时使用临时通道，HTTP 和 SOCKS5 入口保持关闭。'}</p>`
+      : '<p>测量 NAS 容器连到节点服务器端口的 TCP 耗时。选最快按此延迟排序，指定站点能否访问可另做连通性检测。</p>'}</div></section>
     <div class="node-grid" id="node-grid">${cardsView(model)}</div></div>`
 }
 
@@ -422,8 +440,8 @@ export function routingView(model) {
           ${settingSwitch('aiPolicyEnabled','启用 AI 服务独立出口',aiPolicyEnabled,!aiMode)}
           <label class="field"><span>AI 专用节点</span><select name="aiNodeId"${aiMode ? '' : ' disabled'}>${option('','请选择节点',aiNodeId || '')}
           ${model.nodes.map(node => {
-            const result = probeFor(node,model.probeTarget)
-            const latency = result?.status === 'ok' && Number.isFinite(result.latencyMs) ? ` · ${result.latencyMs} ms` : ''
+            const result = node.latency
+            const latency = result?.status === 'ok' && Number.isFinite(result.latencyMs) ? ` · TCP ${result.latencyMs} ms` : ''
             return option(node.id,node.name+latency,aiNodeId)
           }).join('')}</select></label>
           <fieldset${aiMode ? '' : ' disabled'}><legend>服务范围</legend>${groupChoices('aiGroups',['openai','anthropic','gemini'],config.aiGroups || ['openai','anthropic','gemini'])}</fieldset>

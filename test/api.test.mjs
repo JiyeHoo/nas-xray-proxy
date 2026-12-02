@@ -14,7 +14,7 @@ const pass = 'synthetic-password-not-for-output'
 const subscription = 'https://example.com/feed?token=synthetic-subscription-secret'
 const sample = (name, address) => ({ protocol: 'shadowsocks', name, address, port: 443, method: 'aes-256-gcm', password: pass })
 
-async function setup(t, { beforeStop = () => {}, beforeIsolatedProbe = () => {} } = {}) {
+async function setup(t, { beforeStop = () => {}, beforeIsolatedProbe = () => {}, measureLatency } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'proxy-api-'))
   const disk = createStore(directory, { managementPort: 3092 })
   let shouldFailSave = false
@@ -65,6 +65,7 @@ async function setup(t, { beforeStop = () => {}, beforeIsolatedProbe = () => {} 
     },
   }
   const service = createService({ store, manager, managementPort: 3092, now: () => clock,
+    measureLatency,
     loadSubscription: async () => remote,
     probeCandidates: async (nodes, endpoint, { target }) => {
       if (!running) assert.deepEqual(endpoint, isolatedProbeEndpoint)
@@ -492,6 +493,105 @@ test('disabled business proxy supports isolated node probes and choosing a measu
   const saved = createStore(directory, { managementPort: 3092 }).initial
   assert.equal(saved.proxyEnabled, false)
   assert.equal(saved.activeNodeId, fastest.id)
+})
+
+test('direct TCP latency is available with the business proxy off and ranks independently of website probes', async t => {
+  const measured = []
+  const { api, directory, applies, startedStates, isolatedProbeBatches, setProbeResult } = await setup(t, {
+    measureLatency: async nodes => {
+      measured.push(nodes.map(node => node.id))
+      return nodes.map(node => ({ nodeId: node.id, status: 'ok', latencyMs: node.name === 'TCP 更快' ? 12 : 85 }))
+    },
+  })
+  for (const name of ['站点更快', 'TCP 更快']) {
+    assert.equal((await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'unused.example.com') }))[0], 200)
+  }
+  const [, { nodes: [siteFast, tcpFast] }] = await api('nodes')
+  const before = applies()
+  assert.equal((await api('proxy', 'PATCH', { enabled: false }))[0], 200)
+  for (const body of [
+    { ids: ['invalid-node-id'] },
+    { ids: 'invalid-node-id' },
+    { address: '127.0.0.1', port: 443 },
+    { ids: [siteFast.id], target: 'github' },
+  ]) assert.equal((await api('nodes/latency', 'POST', body))[0], 400)
+  assert.equal(measured.length, 0)
+
+  const [singleCode, initial] = await api('nodes/latency', 'POST', { ids: [siteFast.id, siteFast.id] })
+  assert.equal(singleCode, 200)
+  assert.deepEqual(initial.results.map(({ nodeId, status, latencyMs }) => [nodeId, status, latencyMs]), [[siteFast.id, 'ok', 85]])
+  const [allCode, all] = await api('nodes/latency', 'POST', {})
+  assert.equal(allCode, 200)
+  assert.deepEqual(all.results.map(({ nodeId, latencyMs }) => [nodeId, latencyMs]), [[siteFast.id, 85], [tcpFast.id, 12]])
+  assert.deepEqual(measured, [[siteFast.id], [siteFast.id, tcpFast.id]])
+  assert.deepEqual(isolatedProbeBatches, [])
+  assert.deepEqual(startedStates, [])
+
+  const listedNodes = async () => (await api('nodes'))[1].nodes
+  let nodes = await listedNodes()
+  assert.equal(nodes[0].latency.latencyMs, 85)
+  assert.equal(nodes[1].latency.latencyMs, 12)
+  assert.deepEqual(nodes.map(node => node.probes), [{}, {}])
+  setProbeResult(node => ({ nodeId: node.id, status: 'ok', statusCode: 200, latencyMs: node.id === siteFast.id ? 36 : 160 }))
+  assert.equal((await api('nodes/probe', 'POST', { target: 'github' }))[0], 200)
+  nodes = await listedNodes()
+  assert.equal(nodes[0].probes.github.latencyMs, 36)
+  assert.equal(nodes[1].probes.github.latencyMs, 160)
+  assert.equal(nodes[0].latency.latencyMs, 85)
+  assert.equal(nodes[1].latency.latencyMs, 12)
+
+  const choose = async body => {
+    const [code, selected] = await api('nodes/activate-fastest', 'POST', { probeFirst: true, ...body })
+    assert.equal(code, 200)
+    assert.equal(selected.proxyEnabled, false)
+    assert.equal(selected.running, false)
+    return selected.activeNodeId
+  }
+  assert.equal(await choose({ method: 'latency' }), tcpFast.id)
+  assert.equal(await choose({ method: 'site', target: 'github' }), siteFast.id)
+  assert.equal(await choose({ target: 'github' }), siteFast.id)
+  assert.equal((await api('nodes/activate-fastest', 'POST', { method: 'invalid' }))[0], 400)
+  assert.equal(applies(), before)
+  assert.deepEqual(startedStates, [])
+  assert.equal(isolatedProbeBatches.length, 1)
+  assert.equal(createStore(directory, { managementPort: 3092 }).initial.proxyEnabled, false)
+
+  assert.equal((await api('nodes/' + tcpFast.id, 'PATCH', { fields: { name: '新名称' } }))[0], 200)
+  assert.equal((await api('nodes'))[1].nodes.find(node => node.id === tcpFast.id).latency.latencyMs, 12)
+  assert.equal((await api('nodes/' + tcpFast.id, 'PATCH', { fields: { port: 8443 } }))[0], 200)
+  nodes = await listedNodes()
+  assert.equal(nodes[1].latency, null)
+  assert.equal(nodes[1].probes.github, undefined)
+  assert.equal(nodes[0].latency.latencyMs, 85)
+})
+
+test('latency fastest runs one direct measurement when no eligible cache exists', async t => {
+  let measured = 0
+  const { api, applies, isolatedProbeBatches, startedStates } = await setup(t, {
+    async measureLatency(nodes) {
+      measured++
+      return nodes.map(node => node.name === '可达线路'
+        ? { nodeId: node.id, status: 'ok', latencyMs: 42 }
+        : { nodeId: node.id, status: 'error', reason: 'fixture-private-network-message', latencyMs: 1 })
+    },
+  })
+  for (const name of ['不可达线路', '可达线路']) {
+    await api('nodes/import', 'POST', { mode: 'manual', fields: sample(name, 'unused.example.com') })
+  }
+  const [, { nodes: [unreachable, reachable] }] = await api('nodes')
+  const before = applies()
+  await api('proxy', 'PATCH', { enabled: false })
+  const [code, status] = await api('nodes/activate-fastest', 'POST', { method: 'latency', probeFirst: true })
+  assert.equal(code, 200)
+  assert.equal(status.activeNodeId, reachable.id)
+  assert.equal(status.proxyEnabled, false)
+  assert.equal(measured, 1)
+  assert.deepEqual(startedStates, [])
+  assert.deepEqual(isolatedProbeBatches, [])
+  assert.equal(applies(), before)
+  const failed = (await api('nodes'))[1].nodes.find(node => node.id === unreachable.id).latency
+  assert.equal(failed.status, 'error')
+  assert.doesNotMatch(JSON.stringify(failed), /fixture-private-network-message/)
 })
 
 test('failed enabling keeps the proxy disabled and keeps diagnostics private', async t => {

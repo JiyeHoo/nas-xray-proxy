@@ -1,6 +1,6 @@
 import {request, nodePath, subPath} from './api.js'
 import {
-  brandView, button, canProbeNodes, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
+  brandView, button, canMeasureNodes, cardsView, connectCommand, describeProbe, describeProbeRoute, dialogView,
   empty, escape, filteredLogs, guardSummary, guardView, importView, manualView, modeView, navView,
   nodeFields, nodesView, overviewTraffic, overviewView, proxyIsEnabled, proxyIsOnline, routingModes, routingView, sidebarTraffic,
   subForm, subscriptionsView, supportsAi, topTools, views,
@@ -13,6 +13,7 @@ const main = byId('content')
 const writeOnly = new Set(['address', 'password', 'uuid', 'publicKey', 'shortId'])
 const themePreference = 'nas-xray-proxy-theme'
 const probePreference = 'nas-xray-proxy-test-target'
+const entrancePreference = 'nas-xray-proxy-entrance-target'
 const protocolName = protocol => protocol === 'shadowsocks' ? 'ss' : protocol
 const defaultTargets = [{id:'cloudflare',label:'Cloudflare'},{id:'github',label:'GitHub'},{id:'openai',label:'OpenAI'}]
 const renderers = {overview:overviewView,nodes:nodesView,routing:routingView,subscriptions:subscriptionsView,guard:guardView}
@@ -46,6 +47,8 @@ const state = {
   logQuery:'',
   probeTargets:defaultTargets,
   probeTarget:preference(probePreference),
+  entryTarget:preference(entrancePreference) ?? preference(probePreference),
+  nodeMethod:'latency',
   nodeQuery:'',
   nodeStatus:'all',
   nodeSort:'latency',
@@ -144,10 +147,11 @@ async function loadData() {
   state.subscriptions = subs.subscriptions
   state.routing = configuration.routing
   state.probeTargets = status.probeTargets?.length ? status.probeTargets : defaultTargets
-  if (!state.probeTargets.some(item=>item.id===state.probeTarget)) {
-    const preset = state.routing.mode === 'domains' && ['openai','github'].find(id=>state.routing.groups?.includes(id))
-    state.probeTarget=[preset,'cloudflare',state.probeTargets[0].id].find(id=>state.probeTargets.some(item=>item.id===id))
-  }
+  const supportedTarget = id => state.probeTargets.some(item=>item.id===id)
+  const preset = state.routing.mode === 'domains' && ['openai','github'].find(id=>state.routing.groups?.includes(id))
+  const defaultTarget = [preset,'cloudflare',state.probeTargets[0].id].find(supportedTarget)
+  if (!supportedTarget(state.probeTarget)) state.probeTarget=defaultTarget
+  if (!supportedTarget(state.entryTarget)) state.entryTarget=defaultTarget
 }
 
 function applyStatus(status) {
@@ -485,8 +489,13 @@ document.addEventListener('change',async event=>{
   const target=event.target
   if (target.hasAttribute('data-probe-target')) {
     if (!state.probeTargets.some(option=>option.id===target.value)) return
-    state.probeTarget=target.value
-    remember(probePreference,target.value)
+    if (target.dataset.probeTarget==='entrance') {
+      state.entryTarget=target.value
+      remember(entrancePreference,target.value)
+    } else {
+      state.probeTarget=target.value
+      remember(probePreference,target.value)
+    }
     render()
   } else if (target.id==='node-sort') {
     state.nodeSort=target.value
@@ -510,11 +519,13 @@ function probeMessage(result,target) {
   const detail=[result?.statusCode && 'HTTP '+result.statusCode,describeProbeRoute(result?.route)].filter(Boolean)
   return `${target.label} 实测 · ${[text,...detail].join(' · ')}`
 }
-function onProbe(action,id,target) {
-  if (action==='probe-active') return perform(()=>post('proxy/test-active',{target:target.id}),{
-    progress:`正在实测当前入口 · ${target.label}…`,success:result=>probeMessage(result.result,target),
-  })
+function measureCandidates(action,id,target,method) {
   const ids=action==='probe-all' ? [] : [id]
+  if (method==='latency') return perform(()=>post('nodes/latency',{ids}),{
+    progress:'正在测量 NAS 到节点服务器的 TCP 延迟…',
+    success:({results})=>ids.length ? `节点 TCP 延迟 · ${describeProbe(results[0]).text}`
+      : `已测 ${results.length} 个节点，${results.filter(result=>result.status==='ok').length} 个 TCP 可达。`,
+  })
   return perform(()=>post('nodes/probe',{ids,target:target.id}),{
     progress:`正在测试节点到 ${target.label} 的连通性…`,
     success:({results})=>ids.length ? probeMessage(results[0],target)
@@ -581,7 +592,7 @@ document.addEventListener('click',event=>{
       break
     }
     case 'set-mode':
-      if (id!==state.routing.mode) perform(()=>post('routing/mode',{mode:id,target:target.id}),{
+      if (id!==state.routing.mode) perform(()=>post('routing/mode',{mode:id,target:state.entryTarget}),{
         progress:'正在应用出站模式…',success:'出站模式已切换为「'+routingModes[id][1]+'」。',
         finish:()=>{state.ruleResult=null},
       })
@@ -599,20 +610,40 @@ document.addEventListener('click',event=>{
         progress:'正在应用 AI 策略…',success:'已更新 AI 策略。',finish:()=>dropDraft(['aiPolicyEnabled']),
       })
       break
-    case 'probe-active':
-      if (proxyIsOnline(state.status)) void onProbe(action,id,target)
+    case 'set-node-method':
+      if (id==='latency' || id==='site') {
+        state.nodeMethod=id
+        state.nodeStatus='all'
+        render()
+      }
       break
-    case 'probe-node':
-    case 'probe-all':
-      if (canProbeNodes(state.status) && (action!=='probe-node' || node)) void onProbe(action,id,target)
-      break
-    case 'pick-fastest':
-      if (!canProbeNodes(state.status)) break
-      perform(()=>post('nodes/activate-fastest',{target:target.id,probeFirst:true}),{
-        progress:`正在选择到 ${target.label} 最快的可用节点…`,success:'已选择最快可用节点。',finish:()=>{state.ruleResult=null},
+    case 'probe-active': {
+      const entranceTarget=state.probeTargets.find(item=>item.id===state.entryTarget)
+      if (proxyIsOnline(state.status)) perform(()=>post('proxy/test-active',{target:entranceTarget.id}),{
+        progress:`正在测试当前入口 · ${entranceTarget.label}…`,
+        success:result=>probeMessage(result.result,entranceTarget),
       })
       break
+    }
+    case 'probe-node':
+    case 'probe-all':
+      if (canMeasureNodes(state.status,state.nodeMethod) && (action!=='probe-node' || node)) {
+        void measureCandidates(action,id,target,state.nodeMethod)
+      }
+      break
+    case 'pick-fastest': {
+      const method=state.page==='nodes' ? state.nodeMethod : 'latency'
+      if (!canMeasureNodes(state.status,method)) break
+      const body={method,probeFirst:true,...(method==='site' && {target:target.id})}
+      perform(()=>post('nodes/activate-fastest',body),{
+        progress:method==='site' ? `正在选择访问 ${target.label} 最快的节点…` : '正在选择 TCP 延迟最低的可达节点…',
+        success:method==='site' ? `已选用访问 ${target.label} 最快的节点。` : '已按 TCP 延迟选用最快节点。',
+        finish:()=>{state.ruleResult=null},
+      })
+      break
+    }
     case 'prune':
+      if (state.nodeMethod!=='site') break
       confirm('清理不可达节点',`将移除近期测试 ${target.label} 时失败或受限的节点。主出口和 AI 专用节点会保留。`,
         ()=>post('nodes/prune-dead',{target:target.id}),{
           submit:'清理节点',danger:true,progress:'正在清理节点…',
