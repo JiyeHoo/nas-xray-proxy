@@ -1,0 +1,11 @@
+The bundled geoip.dat and geosite.dat are unmodified files from the official
+XTLS/Xray-core v26.11.9 release ZIP for the selected architecture.
+https://github.com/XTLS/Xray-core/releases/tag/v26.11.9
+
+Source, rules, and build workflows
+https://github.com/XTLS/Xray-rules-dat
+https://github.com/XTLS/Xray-rules-dat/tree/geoip
+https://github.com/XTLS/Xray-rules-dat/tree/geosite
+https://github.com/XTLS/Xray-core/blob/v26.11.9/.github/workflows/scheduled-assets-update.yml
+
+Upstream license files are included from Xray-rules-dat 0f8082e3b11bbe8ee65f26de86cbd2e0d510c983.

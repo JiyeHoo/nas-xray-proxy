@@ -34,7 +34,7 @@ function chip(text, tone = '') {
 
 export function describeProbe(probe) {
   switch (probe?.status) {
-    case 'ok': return {text: Number.isFinite(probe.latencyMs) ? `${probe.latencyMs} ms · 可用` : '可用', tone: 'ok'}
+    case 'ok': return {text: Number.isFinite(probe.latencyMs) ? `${probe.latencyMs} ms · 可达` : '可达', tone: 'ok'}
     case 'blocked': return {text: '地区或策略受限', tone: 'warn'}
     case 'degraded': return {text: probe.statusCode ? `HTTP ${probe.statusCode} · 异常` : '响应异常', tone: 'warn'}
     case 'error': return {text: /^(?:timeout|timed.out|(?:请求)?超时)$/i.test(probe.reason ?? '') ? '超时' : '不可达', tone: 'error'}
@@ -47,33 +47,60 @@ function probeChip(probe) {
   return chip(text, tone)
 }
 
-function probeDetail(probe) {
-  if (probe?.status === 'ok') return 'HTTP 401 · OpenAI 接口可达'
-  if (probe?.statusCode) return `HTTP ${probe.statusCode}`
-  return '实测仅检查接口可达性'
+export function describeProbeRoute(route) {
+  return {
+    'selected-node': '经所选节点',
+    'routing-policy': '按当前分流规则',
+    direct: '本机直连',
+  }[route] || ''
 }
 
-function liveStatus(status, busy) {
-  const {running, version, activeNodeName, previousNodeName, previousNodeId, activeNodeId, activeProbe, proxyAddress, socksAddress} = status
-  const probe = describeProbe(activeProbe)
+export function probeFor(probes, legacy, targetId) {
+  return probes?.[targetId] ?? (targetId === 'openai' ? legacy : null)
+}
+
+const routingModes = {
+  all: {label: '全局代理', description: '此入口收到的请求全部经所选节点发出。'},
+  'bypass-cn': {label: '绕过中国大陆', description: '局域网和中国大陆地址直连，其余请求经所选节点发出。'},
+  domains: {label: '按域名分流', description: '命中的域名经所选节点发出，其余请求按下方设置处理。'},
+  direct: {label: '全部直连', description: '此入口收到的请求全部从本机直连。'},
+}
+
+export function routingDescription(mode) {
+  return routingModes[mode]?.description || ''
+}
+
+function liveStatus(model, target) {
+  const {status, busy, probeTargets, routing} = model
+  const {running, version, activeNodeName, previousNodeName, previousNodeId, activeNodeId, activeProbe, activeProbes, proxyAddress, socksAddress} = status
+  const result = probeFor(activeProbes, activeProbe, target.id)
+  const route = describeProbeRoute(result?.route)
+  const detail = [result?.statusCode && `HTTP ${result.statusCode}`, route].filter(Boolean).join(' · ')
+  const mode = routing?.mode || status.routing?.mode
   return `<section class="card status-card" aria-labelledby="status-heading">
     <div class="status-top">
-      <div class="status-label"><h2 id="status-heading">当前出口</h2>
+      <div class="status-label"><h2 id="status-heading">代理状态</h2>
         ${chip(running ? '运行中' : '已停止', running ? 'ok' : '')}
         ${version ? `<small>${escape(/^xray\b/i.test(version) ? version : 'Xray ' + version)}</small>` : ''}
       </div>
-      ${button('运行日志', 'logs', {kind: 'sm', glyph: 'logs', disabled: !!busy})}
+      <div class="status-tools">
+        <label class="target-picker">测速目标
+          <select class="filter-select" id="probe-target" data-busy-lock${probeTargets?.length === 1 ? ' disabled' : ''}>${(probeTargets || [target]).map(option =>
+            `<option value="${escape(option.id)}"${option.id === target.id ? ' selected' : ''}>${escape(option.label)}</option>`).join('')}</select>
+        </label>
+        ${button('运行日志', 'logs', {kind: 'sm', glyph: 'logs', disabled: !!busy})}
+      </div>
     </div>
     <dl class="status-metrics">
-      <div class="metric"><dt>当前节点</dt><dd>${escape(activeNodeName || '未选择')}</dd></div>
-      <div class="metric"><dt>OpenAI 连通性</dt><dd>${chip(probe.text, probe.tone)}<small class="hint">${escape(probeDetail(activeProbe))}</small></dd></div>
+      <div class="metric"><dt>所选节点</dt><dd>${escape(activeNodeName || '未选择')}${routingModes[mode] ? `<small class="hint">${routingModes[mode].label}</small>` : ''}</dd></div>
+      <div class="metric"><dt>入口实测 · ${escape(target.label)}</dt><dd>${probeChip(result)}<small class="hint">${escape(detail || '通过本机 HTTP 入口测试')}</small></dd></div>
       <div class="metric"><dt>本机 HTTP 代理</dt><dd class="address"><code>${escape(proxyAddress || '未配置')}</code>
         ${proxyAddress ? button('', 'copy-proxy', {kind:'sm icon-only', glyph:'copy', label:'复制 HTTP 代理地址'}) : ''}</dd>
         ${socksAddress ? `<small class="hint socks">SOCKS5 <code>${escape(socksAddress)}</code></small>` : ''}
       </div>
     </dl>
     <div class="status-actions"><div class="button-row">
-      ${button('实测当前出口', 'probe-active', {kind: 'soft', glyph: 'activity', disabled: !!busy || !running || !activeNodeId})}
+      ${button('实测当前入口', 'probe-active', {kind: 'soft', glyph: 'activity', disabled: !!busy || !running || (!activeNodeId && mode !== 'direct')})}
       ${button('切回上一节点', 'rollback', {glyph: 'undo', disabled: !!busy || !previousNodeId})}
       ${button('重启内核', 'restart', {glyph: 'refresh', disabled: !!busy})}
     </div>${previousNodeName ? `<small class="hint">上一节点 · ${escape(previousNodeName)}</small>` : ''}</div>
@@ -82,19 +109,19 @@ function liveStatus(status, busy) {
 
 const protocolLabels = {ss: 'SS', shadowsocks: 'SS', vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan'}
 
-function nodeRow(node, model) {
+function nodeRow(node, model, targetId) {
   const active = node.id === model.status.activeNodeId
   const busy = !!model.busy
   const protocol = protocolLabels[node.protocol] || node.protocol || '—'
   return `<tr ${active ? 'class="active"' : ''}>
       <td class="node-identity">
         <div class="row-title"><strong class="node-name">${escape(node.name)}</strong>
-          ${active ? chip('当前使用', 'active') : ''}
+          ${active ? chip('已选用', 'active') : ''}
           ${node.retained ? chip('订阅已移除', 'warn') : ''}
         </div><span class="row-sub">${escape([protocol, node.addressSummary].filter(Boolean).join(' · '))}</span>
       </td>
       <td class="node-source">${escape(node.sourceName || '手动')}</td>
-      <td class="node-probe">${probeChip(node.probe)}</td>
+      <td class="node-probe">${probeChip(probeFor(node.probes, node.probe, targetId))}</td>
       <td class="node-actions"><div class="button-row row-actions">
         ${button('测速', 'probe-node', {kind: 'sm', id: node.id, disabled: busy, label: '测速 ' + node.name})}
         ${button('编辑', 'edit-node', {kind: 'sm', id: node.id, disabled: busy, label: '编辑 ' + node.name})}
@@ -117,17 +144,19 @@ export function empty(glyph, title, detail, controls = '') {
 }
 
 export function nodesView(model) {
-  const {nodes, status, filter, busy} = model
+  const {nodes, filter, busy} = model
+  const target = model.probeTargets?.find(option => option.id === model.probeTarget) || {id: 'openai', label: 'OpenAI'}
+  const available = nodes.filter(node => probeFor(node.probes, node.probe, target.id)?.status === 'ok')
   const groups = [...new Set(nodes.map(sourceLabel))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  const shown = nodes.filter(node => (!filter.available || node.probe?.status === 'ok') && (!filter.source || sourceLabel(node) === filter.source))
+  const shown = (filter.available ? available : nodes).filter(node => !filter.source || sourceLabel(node) === filter.source)
   return `<div class="heading">
-    <div><h1>代理节点</h1><p>测试 OpenAI 连通性，切换容器内应用使用的代理出口。</p></div>
+    <div><h1>代理节点</h1><p>查看代理入口，测试节点连通性并选择出口。</p></div>
     ${button('新增节点', 'new-node', {kind: 'primary', glyph: 'plus', disabled: !!busy})}
   </div>
   <div class="stack">
-    ${liveStatus(status, busy)}
+    ${liveStatus(model, target)}
     <section class="card list-card" aria-labelledby="list-heading">
-      <div class="section-head"><div><h2 id="list-heading">节点列表</h2><p>${nodes.length} 个节点 · ${nodes.filter(node => node.probe?.status === 'ok').length} 个 OpenAI 可达</p></div>
+      <div class="section-head"><div><h2 id="list-heading">节点列表</h2><p>${nodes.length} 个节点 · ${available.length} 个可访问 ${escape(target.label)}</p></div>
         ${button('全量测速', 'probe-all', {glyph: 'activity', disabled: !!busy || nodes.length === 0})}
       </div>
       ${nodes.length ? `<div class="filters">
@@ -139,9 +168,9 @@ export function nodesView(model) {
         </select>
       </div>` : ''}
       ${shown.length ? `<table class="table">
-        <caption class="sr-only">代理节点及 OpenAI 实测结果</caption>
-        <thead><tr><th scope="col">节点</th><th scope="col">来源</th><th scope="col">OpenAI 实测</th><th scope="col">操作</th></tr></thead>
-        <tbody>${shown.map(node => nodeRow(node, model)).join('')}</tbody>
+        <caption class="sr-only">代理节点及 ${escape(target.label)} 实测结果</caption>
+        <thead><tr><th scope="col">节点</th><th scope="col">来源</th><th scope="col">${escape(target.label)} 实测</th><th scope="col">操作</th></tr></thead>
+        <tbody>${shown.map(node => nodeRow(node, model, target.id)).join('')}</tbody>
       </table>` : nodes.length
         ? empty('list', '没有匹配的节点', '调整来源或取消「仅看可用」后重试。', button('清除筛选', 'reset-filter'))
         : empty('list', '先添加一个代理节点', '可导入 Xray 配置、分享链接或订阅。', button('前往订阅与导入', 'go-sources', {kind: 'soft', glyph: 'arrow'}))}
@@ -196,7 +225,8 @@ const checked = condition => condition ? ' checked' : ''
 export function routingView(model, draft) {
   const {mode, proxyPort, socksEnabled, socksPort, groups, domains, unmatched} = draft || model.routing
   const address = model.status.proxyAddress || `http://127.0.0.1:${Number(proxyPort) || 10820}`
-  return `<div class="heading"><div><h1>分流与接入</h1><p>选择哪些请求使用此代理，并把 DeepSeek Harness 接到新的出口。</p></div></div>
+  const socksAddress = model.status.socksAddress
+  return `<div class="heading"><div><h1>分流与接入</h1><p>选择请求的出站方式，并为容器内应用配置代理入口。</p></div></div>
     <div class="grid-two">
       <section class="card card-pad help-card" aria-labelledby="routing-heading">
         <h2 id="routing-heading">分流设置</h2>
@@ -204,10 +234,12 @@ export function routingView(model, draft) {
           <div class="form-grid">
             <label class="field"><span>HTTP 代理端口</span>
               <input type="number" inputmode="numeric" id="proxy-port" name="proxyPort" min="1024" max="65535" required value="${escape(proxyPort)}"></label>
-            <label class="field"><span>代理范围</span>
-              <select name="mode" id="routing-mode"><option value="domains"${mode === 'domains' ? ' selected' : ''}>仅代理指定域名</option><option value="all"${mode === 'all' ? ' selected' : ''}>全部走当前节点</option></select></label>
+            <label class="field"><span>出站方式</span>
+              <select name="mode" id="routing-mode" aria-describedby="routing-mode-hint">${Object.entries(routingModes).map(([value, entry]) =>
+                `<option value="${value}"${mode === value ? ' selected' : ''}>${entry.label}</option>`).join('')}</select></label>
           </div>
-          <div class="form-section form" id="domain-fields"${mode === 'all' ? ' hidden' : ''}>
+          <p class="hint" id="routing-mode-hint" aria-live="polite">${escape(routingDescription(mode))}</p>
+          <div class="form-section form" id="domain-fields"${mode !== 'domains' ? ' hidden' : ''}>
             <fieldset><legend>预设域名</legend><div class="choices">${Object.entries(ruleGroups).map(([id, label]) =>
               `<label class="choice"><input type="checkbox" name="groups" value="${id}"${checked(groups.includes(id))}> ${label}</label>`).join('')}</div>
             </fieldset>
@@ -218,7 +250,7 @@ export function routingView(model, draft) {
               <select name="unmatched"><option value="reject"${unmatched === 'reject' ? ' selected' : ''}>拒绝请求</option><option value="direct"${unmatched === 'direct' ? ' selected' : ''}>本机直连</option></select></label>
           </div>
           <div class="form-section form">
-            <fieldset><legend>其他应用</legend>
+            <fieldset><legend>可选入口</legend>
               <label class="choice"><input type="checkbox" name="socksEnabled" id="socks-enabled"${checked(socksEnabled)}> 启用本机 SOCKS5</label>
             </fieldset>
             <label class="field" id="socks-field"${socksEnabled ? '' : ' hidden'}><span>SOCKS5 代理端口</span>
@@ -230,14 +262,26 @@ export function routingView(model, draft) {
         </form>
       </section>
       <section class="card card-pad help-card" aria-labelledby="connect-heading">
-        <h2 id="connect-heading">接入 DeepSeek Harness</h2>
-        <div class="inline-code"><code>${escape(address)}</code>${button('复制', 'copy-proxy', {kind: 'sm', glyph: 'copy', disabled: !model.status.proxyAddress})}</div>
-        <ol>
-          <li>在「代理节点」选中一个节点，再点击「实测当前出口」，确认 OpenAI 接口可达。</li>
-          <li>若已使用旧的 <code>10819</code> HTTP 转接，保留入口，只将 <code>api.openai.com:443</code> 的出站指向上面的 HTTP 代理。其他部署可把 OpenAI 提供方的 HTTP 代理指向该地址。</li>
-          <li>在 DSH 新建 GPT 对话，确认流式回复完整。若接入失败，可恢复原路由到 <code>127.0.0.1:10808</code>。</li>
-        </ol>
-        <p class="hint">如将此地址设为 DSH 进程的全局 HTTPS 代理，请先确认其余模型和服务也可访问。接口实测不校验模型账号或 API Key。</p>
+        <h2 id="connect-heading">接入容器内应用</h2>
+        <p class="hint">分流规则只影响显式使用此入口的客户端。应用要与代理在同一个容器内运行，或共享它的网络命名空间。</p>
+        <div class="form-section help-card">
+          <h3>HTTP 代理</h3>
+          <div class="inline-code"><code>${escape(address)}</code>${button('复制', 'copy-proxy', {kind: 'sm', glyph: 'copy', label: '复制 HTTP 代理地址', disabled: !model.status.proxyAddress})}</div>
+          <p class="hint">把上面的地址填入应用的 HTTP 代理设置。若应用读取进程环境变量，启动前可设置如下。</p>
+          <pre class="proxy-env"><code>export HTTP_PROXY=${escape(address)}
+export HTTPS_PROXY=${escape(address)}</code></pre>
+        </div>
+        <div class="form-section help-card">
+          <h3>SOCKS5 代理</h3>
+          ${socksAddress
+            ? `<div class="inline-code"><code>${escape(socksAddress)}</code>${button('复制', 'copy-socks', {kind: 'sm', glyph: 'copy', label: '复制 SOCKS5 代理地址'})}</div>
+              <p class="hint">在支持 SOCKS5 的应用中选择 SOCKS5，再填写对应主机和端口。</p>`
+            : '<p class="hint">应用支持 SOCKS5 时，可到「分流设置」启用此入口。</p>'}
+        </div>
+        <p class="hint">配置后，在「代理节点」实测当前入口，再用应用发出一次请求确认接入。</p>
+        <details class="connect-example"><summary>DeepSeek Harness 接入示例</summary>
+          <p class="hint">DeepSeek Harness 可使用上面的 HTTP 代理地址。已有专用 HTTP 转接的部署，可以只把所需域名的出站指向此入口。保存后新建一轮对话，验证请求与流式回复。</p>
+        </details>
       </section>
     </div>`
 }

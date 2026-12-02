@@ -78,7 +78,7 @@ function apiRoutes(service) {
     ['POST', /^nodes\/([^/]+)\/activate$/, (_, id) => service.activate(id)],
     ['PATCH', /^nodes\/([^/]+)$/, (data, id) => service.edit(id, data)],
     ['DELETE', /^nodes\/([^/]+)$/, (_, id) => service.remove(id)],
-    ['POST', /^proxy\/test-active$/, () => service.testActive()],
+    ['POST', /^proxy\/test-active$/, data => service.testActive(data)],
     ['GET', /^subscriptions$/, () => ({ subscriptions: service.subscriptions() })],
     ['POST', /^subscriptions$/, data => service.addSubscription(data)],
     ['POST', /^subscriptions\/([^/]+)\/refresh$/, (_, id) => service.refreshSubscription(id)],

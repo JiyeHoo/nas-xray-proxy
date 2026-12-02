@@ -2,25 +2,56 @@
   "schemaVersion": 1,
   "id": "xray-proxy",
   "name": "代理节点管理",
-  "summary": "给 DeepSeek Harness 的 GPT 等应用提供独立的 Xray 出口，支持导入订阅、检测连通和切换节点。",
-  "shortDesc": "导入节点，实测 OpenAI 连通性，一键切换与回退。",
+  "summary": "为容器内应用提供独立的 Xray HTTP 与 SOCKS5 代理，支持订阅导入、连通性检测、节点切换与回退。",
+  "shortDesc": "容器内通用代理，支持全局代理、绕过中国大陆、按域名分流和直连。",
   "icon": "xray",
   "category": "other",
   "categoryLabel": "网络工具",
   "preferredStorage": "system",
   "defaultDataSubdir": "Xray-Proxy",
   "highlights": [
-    "独立 Xray 进程和回环代理端口",
-    "并发实测 OpenAI 连通性，测速时当前出口继续工作",
-    "支持现有 Xray 出站、分享链接与订阅，切换失败自动恢复"
+    "独立 Xray 进程，提供 HTTP 和可选 SOCKS5 代理",
+    "全局代理、绕过中国大陆、按域名分流和全部直连",
+    "导入节点或订阅，可选择 Cloudflare、GitHub 和 OpenAI 检测连通性"
   ],
-  "firstUseHint": "进入后导入现有节点或订阅，测通后将 DSH 的 OpenAI 专用出站指向默认的 HTTP 回环代理 10820。",
+  "firstUseHint": "导入节点或订阅并选择代理模式，然后把容器内应用的 HTTP 或 SOCKS5 代理指向页面提供的回环地址。",
   "supportedArch": [
     "arm64",
     "x64"
   ],
-  "defaultVersion": "1.0.0",
+  "defaultVersion": "1.1.0",
   "versions": [
+    {
+      "version": "1.1.0",
+      "strategies": [
+        {
+          "type": "single-binary",
+          "arch": [
+            "arm64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v1.1.0/xray-proxy-v1.1.0-linux-arm64.tar.gz",
+          "sha256": "f08e6a41030b34ef3966ae0da0ad4884c072378c616f64c4211b976b235f0a61"
+        },
+        {
+          "type": "single-binary",
+          "arch": [
+            "x64"
+          ],
+          "platform": [
+            "linux"
+          ],
+          "format": "tar.gz",
+          "binary": "bin/xray-proxy",
+          "url": "https://github.com/JiyeHoo/nas-xray-proxy/releases/download/v1.1.0/xray-proxy-v1.1.0-linux-x64.tar.gz",
+          "sha256": "7f221c29b0334758397f3e9bcb5b7165d287e28c26085b4c53ebc3ea8d71e521"
+        }
+      ]
+    },
     {
       "version": "1.0.0",
       "strategies": [

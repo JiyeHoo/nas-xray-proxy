@@ -15,6 +15,11 @@ entries = {
 with zipfile.ZipFile(archive) as source:
     entries["bin/nas-xray-core"] = (source.read("xray"), 0o755)
     entries["licenses/Xray-core.txt"] = (source.read("LICENSE"), 0o644)
+    for asset in ("geoip.dat", "geosite.dat"):
+        entries["bin/" + asset] = (source.read(asset), 0o644)
+
+for notice_path in sorted(root.joinpath("licenses/xray-rules-dat").iterdir()):
+    entries["licenses/xray-rules-dat/" + notice_path.name] = (notice_path.read_bytes(), 0o644)
 
 notice = f"Xray-core {upstream}\nSource: https://github.com/XTLS/Xray-core/tree/{upstream}\n"
 entries["licenses/Xray-core-source.txt"] = (notice.encode(), 0o644)

@@ -1,7 +1,8 @@
 import { domainToASCII } from 'node:url'
+import { probeTargets } from './probe-targets.mjs'
 
 export const loopback = '127.0.0.1'
-export const probeHost = 'api.openai.com'
+export const probeHost = probeTargets.openai.host
 export const routingGroups = Object.freeze({
   openai: Object.freeze(['api.openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com']),
   anthropic: Object.freeze(['anthropic.com', 'claude.ai', 'claude.com']),
@@ -12,6 +13,7 @@ export const routingGroups = Object.freeze({
 const reservedPorts = new Set([2375, 2376, 2379, 2380, 3089, 3099, 5050, 6443, 9222, 9229, 10250, 10255, 10808, 10819, 18789])
 const inboundTags = { http: 'proxy-http', socks: 'proxy-socks', probe: 'probe-http' }
 const outboundTags = { reject: 'reject', direct: 'direct' }
+const probeDomains = Object.values(probeTargets).map(({ host }) => 'full:' + host)
 const protocols = new Set(['shadowsocks', 'vless', 'vmess', 'trojan'])
 const domainPattern = /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z](?:[a-z\d-]{0,61}[a-z\d])?$/i
 
@@ -49,18 +51,35 @@ function businessDomains({ groups, domains }) {
 
 export function routesThroughNode(routing, hostname) {
   if (routing.mode === 'all') return true
-  return businessDomains(routing).some(rule => {
+  return routing.mode === 'domains' && businessDomains(routing).some(rule => {
     const domain = rule.slice('domain:'.length)
     return hostname === domain || hostname.endsWith('.' + domain)
   })
 }
 
+function businessRules(routing, inboundTag, activeTag) {
+  const inbound = { type: 'field', inboundTag }
+  switch (routing.mode) {
+    case 'all': return [{ ...inbound, outboundTag: activeTag }]
+    case 'direct': return [{ ...inbound, outboundTag: outboundTags.direct }]
+    case 'bypass-cn': return [
+      { ...inbound, domain: ['geosite:cn'], outboundTag: outboundTags.direct },
+      { ...inbound, ip: ['geoip:private', 'geoip:cn'], outboundTag: outboundTags.direct },
+      { ...inbound, outboundTag: activeTag },
+    ]
+    case 'domains': {
+      const domain = businessDomains(routing)
+      const fallback = { ...inbound, outboundTag: outboundTags[routing.unmatched] }
+      return domain.length ? [{ ...inbound, domain, outboundTag: activeTag }, fallback] : [fallback]
+    }
+    default: throw new Error('分流模式无效')
+  }
+}
+
 export function compileXray(state, { probePort, probeSecret, managementPort } = {}) {
   const { routing, nodes, activeNodeId } = state
   assertProxyPorts(routing, managementPort)
-  if (!['domains', 'all'].includes(routing.mode) || !['reject', 'direct'].includes(routing.unmatched)) {
-    throw new Error('分流模式无效')
-  }
+  if (!['reject', 'direct'].includes(routing.unmatched)) throw new Error('分流模式无效')
 
   const inbounds = [{ tag: inboundTags.http, listen: loopback, port: routing.proxyPort, protocol: 'http' }]
   if (routing.socksEnabled) {
@@ -93,19 +112,11 @@ export function compileXray(state, { probePort, probeSecret, managementPort } = 
     })
     for (const tag of tags) {
       rules.push({
-        type: 'field', inboundTag: [inboundTags.probe], user: [tag], domain: ['full:' + probeHost],
+        type: 'field', inboundTag: [inboundTags.probe], user: [tag], domain: [...probeDomains],
         network: 'tcp', port: '443', outboundTag: tag,
       })
     }
     rules.push({ type: 'field', inboundTag: [inboundTags.probe], outboundTag: outboundTags.reject })
-  }
-
-  if (routing.mode === 'all') {
-    rules.push({ type: 'field', inboundTag: businessInbounds, outboundTag: activeTag })
-  } else {
-    const domain = businessDomains(routing)
-    if (domain.length) rules.push({ type: 'field', inboundTag: businessInbounds, domain, outboundTag: activeTag })
-    rules.push({ type: 'field', inboundTag: businessInbounds, outboundTag: outboundTags[routing.unmatched] })
   }
 
   return {
@@ -116,6 +127,9 @@ export function compileXray(state, { probePort, probeSecret, managementPort } = 
       { tag: outboundTags.direct, protocol: 'freedom' },
       ...nodeOutbounds,
     ],
-    routing: { domainStrategy: 'AsIs', rules },
+    routing: {
+      domainStrategy: routing.mode === 'bypass-cn' ? 'IPOnDemand' : 'AsIs',
+      rules: [...rules, ...businessRules(routing, businessInbounds, activeTag)],
+    },
   }
 }

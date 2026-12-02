@@ -1,5 +1,6 @@
 import { execFile, fork } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { mkdir, open, rename, rm } from 'node:fs/promises'
 import { createConnection, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -81,6 +82,9 @@ export function createXrayManager({ binary, home, managementPort }) {
   const configPath = join(directory, 'xray.config.json')
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:PATH|LANG|TZ|TMPDIR|LC_[A-Z_]+)$/.test(name)))
   env.HOME = directory
+  env.XRAY_LOCATION_ASSET = dirname(command)
+  try { env.XRAY_LOCATION_ASSET = dirname(realpathSync(command)) }
+  catch { /* Preflight reports an unavailable binary if it cannot run. */ }
   const log = []
   let record = null
   let version = null

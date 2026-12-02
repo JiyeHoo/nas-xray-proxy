@@ -117,6 +117,8 @@ button, select, a, summary { touch-action: manipulation; }
 .status-top { padding: 17px 21px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); }
 .status-label { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
 .status-label small { font-size: .8rem; color: var(--muted); }
+.status-tools, .target-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.target-picker { color: var(--muted); font-size: .8rem; font-weight: 650; }
 .status-metrics { display: grid; grid-template-columns: 1fr .9fr 1.3fr; margin: 0; }
 .metric { min-width: 0; padding: 18px 21px 20px; border-right: 1px solid var(--line); }
 .metric:last-child { border-right: 0; }
@@ -192,9 +194,12 @@ fieldset legend { padding: 0; margin-bottom: 7px; }
 .choice:has(input:checked) { background: var(--brand-bg); border-color: var(--brand-border); color: var(--brand); }
 input:is([type="checkbox"], [type="radio"]) { accent-color: var(--brand); width: 16px; height: 16px; margin: 0; }
 .help-card { min-width: 0; display: grid; gap: 11px; align-content: start; }
-.help-card ol { margin: 0; padding-left: 19px; min-width: 0; overflow-wrap: anywhere; }
-.help-card li + li { margin-top: 10px; }
+.form-section.help-card h3 { margin-bottom: 0; }
 .inline-code { background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; padding: 9px 10px; display: flex; align-items: center; gap: 7px; justify-content: space-between; flex-wrap: wrap; }
+.proxy-env { margin: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
+.connect-example { padding-top: 10px; border-top: 1px solid var(--line); }
+.connect-example summary { cursor: pointer; width: fit-content; font-size: .87rem; font-weight: 650; }
+.connect-example p { margin-top: 6px; }
 
 dialog { width: min(540px, calc(100% - 26px)); max-height: min(90dvh, 880px); padding: 0; border: 1px solid var(--line); border-radius: 19px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-dialog); }
 dialog::backdrop { background: #08122299; }

@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -150,4 +151,19 @@ test('starts an empty official Xray instance and enables a probe after importing
   const { port, secret } = manager.probeEndpoint()
   assert.equal(await connect(port), true)
   assert.equal(Buffer.from(secret, 'base64url').length, 32)
+})
+
+const geoDirectory = process.env.XRAY_TEST_BINARY && dirname(realpathSync(process.env.XRAY_TEST_BINARY))
+test('loads packaged Geo assets from the Xray binary directory, outside the user data directory', {
+  skip: !geoDirectory || ['geoip.dat', 'geosite.dat'].some(asset => !existsSync(join(geoDirectory, asset))),
+}, async t => {
+  const { home, binary, state } = await fixture(t, true)
+  const manager = createXrayManager({ home, binary, managementPort: 3092 })
+  t.after(() => manager.stop())
+  const bypass = { ...state, routing: { ...state.routing, mode: 'bypass-cn' } }
+  await manager.start(bypass)
+  assert.equal(manager.status().running, true)
+  assert.equal(await connect(state.routing.proxyPort), true)
+  const config = JSON.parse(await readFile(join(home, 'xray.config.json'), 'utf8'))
+  assert.equal(config.routing.domainStrategy, 'IPOnDemand')
 })

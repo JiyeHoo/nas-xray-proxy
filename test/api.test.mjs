@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { request } from 'node:http'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createStore } from '../src/store.mjs'
@@ -33,8 +33,12 @@ async function setup(t) {
   }
   const service = createService({ store, manager, managementPort: 3092,
     loadSubscription: async () => remote,
-    probeCandidates: async nodes => nodes.map(({ id }) => ({ nodeId: id, status: 'ok', statusCode: 401, latencyMs: 20 })),
-    probeCurrent: async () => ({ status: 'blocked', statusCode: 403, latencyMs: 32 }),
+    probeCandidates: async (nodes, endpoint, { target }) => nodes.map(({ id }) => (
+      { nodeId: id, status: 'ok', statusCode: target === 'openai' ? 401 : 200, latencyMs: 20 }
+    )),
+    probeCurrent: async (port, { target }) => target === 'openai'
+      ? { status: 'blocked', statusCode: 403, latencyMs: 32 }
+      : { status: 'ok', statusCode: 200, latencyMs: 21 },
   })
   const server = createWebServer({ service, mount: '/openclaw/apps/xray-proxy' })
   server.listen(0, '127.0.0.1')
@@ -84,7 +88,7 @@ test('mount, health, imports, edits, real-exit test, activation, rollback and re
   assert.equal((await api('nodes/' + first.id + '/activate', 'POST', {}))[1].activeNodeName, '新名称')
   assert.equal((await api('nodes/' + first.id, 'DELETE'))[0], 409)
   assert.equal((await api('proxy/test-active', 'POST', {}))[1].result.status, 'blocked')
-  await api('routing', 'PATCH', { groups: [], unmatched: 'direct' })
+  await api('routing', 'PATCH', { mode: 'domains', groups: [], unmatched: 'direct' })
   assert.equal((await api('proxy/test-active', 'POST', {}))[0], 409)
   await api('routing', 'PATCH', { groups: ['openai'], unmatched: 'reject' })
   fail(true)
@@ -141,4 +145,60 @@ test('rejects crossing browser origins, DNS rebinding hosts, and reserved routin
   assert.equal(routing.proxyPort, 10850)
   assert.deepEqual(routing.domains, ['example.com'])
   assert.equal((await api('routing', 'PATCH', { mode: 'domains', domains: ['api.example.com.evil/..'] }))[0], 400)
+})
+
+
+test('uses per-target results and distinguishes routed probes from direct traffic', async t => {
+  const { api } = await setup(t)
+  const initial = (await api('status'))[1]
+  assert.equal(initial.routing.mode, 'bypass-cn')
+  assert.deepEqual(initial.probeTargets.map(target => target.id), ['cloudflare', 'github', 'openai'])
+  assert.equal((await api('nodes/probe', 'POST', { target: 'https://example.com/' }))[0], 400)
+  assert.equal((await api('proxy/test-active', 'POST', { target: '127.0.0.1' }))[0], 400)
+  assert.equal((await api('routing', 'PATCH', { mode: 'unsupported' }))[0], 400)
+  assert.equal((await api('routing', 'PATCH', { mode: 'direct' }))[0], 200)
+  const [, check] = await api('proxy/test-active', 'POST', { target: 'cloudflare' })
+  assert.equal(check.target, 'cloudflare')
+  assert.equal(check.result.route, 'direct')
+  assert.equal((await api('status'))[1].activeProbes.cloudflare.statusCode, 200)
+
+  const fields = sample('演示线路', 'proxy.example.com')
+  await api('nodes/import', 'POST', { mode: 'manual', fields })
+  let node = (await api('nodes'))[1].nodes[0]
+  await api('nodes/probe', 'POST', { ids: [node.id], target: 'github' })
+  await api('nodes/probe', 'POST', { ids: [node.id] })
+  node = (await api('nodes'))[1].nodes[0]
+  assert.equal(node.probes.github.statusCode, 200)
+  assert.equal(node.probe.statusCode, 401)
+  await api('nodes/' + node.id + '/activate', 'POST', {})
+  await api('routing', 'PATCH', { mode: 'bypass-cn' })
+  const [, bypass] = await api('proxy/test-active', 'POST', { target: 'github' })
+  assert.equal(bypass.result.route, 'routing-policy')
+  assert.equal((await api('status'))[1].activeProbes.cloudflare, undefined)
+  await api('routing', 'PATCH', { mode: 'all' })
+  assert.equal((await api('proxy/test-active', 'POST', { target: 'github' }))[1].result.route, 'selected-node')
+})
+
+test('stores new modes with an older-version fallback and preserves prior routing on upgrade', async t => {
+  const { directory } = await setup(t)
+  const path = join(directory, 'state.json')
+  const options = { managementPort: 3092 }
+  const store = createStore(directory, options)
+  const disk = async () => JSON.parse(await readFile(path, 'utf8'))
+  assert.equal(store.initial.routing.mode, 'bypass-cn')
+  assert.equal((await disk()).routing.mode, 'domains')
+  store.save({ ...store.initial, routing: { ...store.initial.routing, mode: 'direct', groups: ['openai'] } })
+  const stored = await disk()
+  assert.equal(stored.routing.mode, 'domains')
+  assert.deepEqual(stored.routing.groups, [])
+  assert.equal(stored.routing.unmatched, 'direct')
+  assert.deepEqual(createStore(directory, options).initial.routing.groups, ['openai'])
+
+  stored.routing = { ...stored.routing, mode: 'all' }
+  await writeFile(path, JSON.stringify(stored))
+  assert.equal(createStore(directory, options).initial.routing.mode, 'all')
+  delete stored.routingPreset
+  stored.routing = { ...stored.routing, mode: 'domains', groups: ['openai'], unmatched: 'reject' }
+  await writeFile(path, JSON.stringify(stored))
+  assert.deepEqual(createStore(directory, options).initial.routing, stored.routing)
 })

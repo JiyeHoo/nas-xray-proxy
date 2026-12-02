@@ -4,7 +4,8 @@ import { isId, isObject, maxNodes, maxSubscriptions, validateRouting } from './s
 import { publicAddress, publicName } from './redact.mjs'
 import { parseUriList, parseXrayJson, parseManual, fetchSubscription, validateSubscriptionUrl, outboundToFields } from './parsers/index.mjs'
 import { probeNodes, probeActive } from './xray/prober.mjs'
-import { probeHost, routesThroughNode } from './xray/compiler.mjs'
+import { routesThroughNode } from './xray/compiler.mjs'
+import { probeTargets, resolveProbeTarget } from './xray/probe-targets.mjs'
 
 const inputFields = new Set(['name', 'protocol', 'address', 'port', 'password', 'uuid', 'method', 'flow', 'security',
   'transport', 'sni', 'fingerprint', 'publicKey', 'shortId', 'path', 'host', 'serviceName', 'alterId', 'cipher'])
@@ -41,14 +42,16 @@ function namedNodes(parsed, subscriptionId = null) {
   })
 }
 
+const listedProbeTargets = Object.values(probeTargets).map(({ id, label }) => ({ id, label }))
+
 function snapshotProbe(result) {
   if (!result || !['ok', 'blocked', 'degraded', 'error'].includes(result.status)) return null
   return {
     status: result.status, latencyMs: Number.isFinite(result.latencyMs) ? Math.round(result.latencyMs) : null,
     statusCode: Number.isInteger(result.statusCode) ? result.statusCode : null,
     reason: ({
-      ok: 'OpenAI 已响应', blocked: '地区或访问策略受限', degraded: '目标有响应，状态异常',
-      error: '超时或连接失败',
+      ok: '目标站点已响应', blocked: '地区或访问策略受限', degraded: '目标有响应，状态异常',
+      error: result.reason === '请求超时' ? '请求超时' : '连接失败',
     })[result.status],
   }
 }
@@ -59,7 +62,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   let pending = Promise.resolve()
   let outstanding = false
   let closing = false
-  let activeProbe = null
+  const activeProbes = new Map()
   const results = new Map()
   const actions = []
   function record(text) {
@@ -92,7 +95,7 @@ export function createService({ store, manager, managementPort, loadSubscription
       const current = candidate.nodes.find(node => node.id === candidate.activeNodeId)
       if (previous.activeNodeId !== candidate.activeNodeId ||
           JSON.stringify(previous.routing) !== JSON.stringify(candidate.routing) ||
-          (current && old.get(current.id) !== JSON.stringify(current.outbound))) activeProbe = null
+          (current && old.get(current.id) !== JSON.stringify(current.outbound))) activeProbes.clear()
       for (const node of candidate.nodes) {
         if (old.get(node.id) !== JSON.stringify(node.outbound)) results.delete(node.id)
       }
@@ -117,7 +120,8 @@ export function createService({ store, manager, managementPort, loadSubscription
   function status() {
     const { running, version } = manager.status()
     const { activeNodeId, previousNodeId, routing } = state
-    return { running, version, activeNodeId, previousNodeId, routing, activeProbe,
+    return { running, version, activeNodeId, previousNodeId, routing, probeTargets: listedProbeTargets,
+      activeProbe: activeProbes.get('openai') ?? null, activeProbes: Object.fromEntries(activeProbes),
       activeNodeName: state.nodes.find(node => node.id === activeNodeId)?.name ?? null,
       previousNodeName: state.nodes.find(node => node.id === previousNodeId)?.name ?? null,
       proxyAddress: 'http://127.0.0.1:' + routing.proxyPort,
@@ -130,10 +134,11 @@ export function createService({ store, manager, managementPort, loadSubscription
       for (const key of ['method', 'flow', 'security', 'transport', 'fingerprint', 'alterId', 'cipher']) {
         if (raw[key] !== undefined) fields[key] = raw[key]
       }
+      const probes = results.get(node.id) ?? {}
       return { id: node.id, name: node.name, protocol: raw.protocol, port: raw.port,
         addressSummary: publicAddress(raw.address), fields, subscriptionId: node.subscriptionId,
         sourceName: state.subscriptions.find(sub => sub.id === node.subscriptionId)?.name ?? '手动',
-        retained: node.retained, probe: results.get(node.id) ?? null }
+        retained: node.retained, probe: probes.openai ?? null, probes }
     })
   }
   async function importNodes(body) {
@@ -196,32 +201,39 @@ export function createService({ store, manager, managementPort, loadSubscription
     return Promise.resolve().then(action).finally(() => { outstanding = false })
   }
   function probe(body) {
+    const { id: target } = resolveProbeTarget(body.target)
     const ids = body.ids ?? []
     if (!Array.isArray(ids) || ids.length > maxNodes || ids.some(id => !isId(id))) throw invalid('请选择有效节点。')
     return probeOperation(async () => {
       const selected = ids.length ? [...new Set(ids)].map(getNode) : state.nodes
-      if (!selected.length) return { results: [] }
+      if (!selected.length) return { target, results: [] }
       const endpoint = manager.probeEndpoint()
       if (!endpoint) throw new AppError(503, 'PROBE_UNAVAILABLE', '内核未就绪，无法检测节点。')
-      const detected = await probeCandidates(selected, endpoint)
-      return { results: detected.map(item => {
+      const detected = await probeCandidates(selected, endpoint, { target })
+      return { target, results: detected.map(item => {
         const result = snapshotProbe(item)
         if (result && state.nodes.find(node => node.id === item.nodeId) === selected.find(node => node.id === item.nodeId)) {
-          results.set(item.nodeId, result)
+          results.set(item.nodeId, { ...results.get(item.nodeId), [target]: result })
         }
         return { nodeId: item.nodeId, ...result }
       }) }
     })
   }
-  function testActive() {
+  function testActive(body = {}) {
+    const target = resolveProbeTarget(body.target)
     return probeOperation(async () => {
-      if (!state.activeNodeId) throw conflict('请先选择一个代理节点。')
-      if (!routesThroughNode(state.routing, probeHost)) throw conflict('当前分流规则未将 OpenAI 请求交给选中的节点。')
-      if (!manager.status().running) throw new AppError(503, 'PROXY_UNAVAILABLE', '独立代理尚未就绪。')
       const started = state
-      const result = snapshotProbe(await probeCurrent(started.routing.proxyPort))
-      if (state === started) activeProbe = result
-      return { result }
+      const { mode, proxyPort } = started.routing
+      if (mode !== 'direct' && !started.activeNodeId) throw conflict('请先选择一个代理节点。')
+      if (mode === 'domains' && !routesThroughNode(started.routing, target.host)) {
+        throw conflict('当前分流规则未将此目标交给选中的节点。可更换检测目标，或对节点单独测速。')
+      }
+      if (!manager.status().running) throw new AppError(503, 'PROXY_UNAVAILABLE', '独立代理尚未就绪。')
+      const checked = snapshotProbe(await probeCurrent(proxyPort, { target: target.id }))
+      const route = mode === 'direct' ? 'direct' : mode === 'bypass-cn' ? 'routing-policy' : 'selected-node'
+      const result = { ...checked, route }
+      if (state === started) activeProbes.set(target.id, result)
+      return { target: target.id, result }
     })
   }
   async function download(url) {
@@ -307,7 +319,7 @@ export function createService({ store, manager, managementPort, loadSubscription
   function restart() {
     return serialize(async () => {
       await manager.restart(state)
-      activeProbe = null
+      activeProbes.clear()
       record('已重启独立 Xray')
       return status()
     })

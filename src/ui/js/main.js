@@ -1,7 +1,7 @@
 import {request, nodePath, subPath} from './api.js'
 import {
-  button, describeProbe, dialogView, empty, escape, importView,
-  manualView, nodeFields, nodesView, routingView, sourceView, subForm,
+  button, describeProbe, describeProbeRoute, dialogView, empty, escape, importView,
+  manualView, nodeFields, nodesView, routingDescription, routingView, sourceView, subForm,
 } from './views.js'
 
 const byId = id => document.getElementById(id)
@@ -12,7 +12,9 @@ const themeSelect = byId('theme')
 const darkMode = window.matchMedia('(prefers-color-scheme: dark)')
 const writeOnly = new Set(['address', 'password', 'uuid', 'publicKey', 'shortId'])
 const protocolName = protocol => protocol === 'shadowsocks' ? 'ss' : protocol
-const requests = {initial: '正在读取代理状态…', probeAll: '正在实测所有节点，现有连接继续运行…'}
+const initialMessage = '正在读取代理状态…'
+const probePreference = 'nas-xray-proxy-test-target'
+const legacyTarget = {id: 'openai', label: 'OpenAI'}
 
 const state = {
   tab: 'nodes',
@@ -20,8 +22,10 @@ const state = {
   nodes: [],
   subscriptions: [],
   routing: null,
+  probeTargets: [],
+  probeTarget: null,
   filter: {available: false, source: ''},
-  busy: requests.initial,
+  busy: initialMessage,
   error: null,
 }
 
@@ -38,6 +42,7 @@ function applyTheme(choice) {
 try {
   const saved = localStorage.getItem('nas-xray-proxy-theme')
   applyTheme(['system', 'light', 'dark'].includes(saved) ? saved : 'system')
+  state.probeTarget = localStorage.getItem(probePreference)
 } catch {
   applyTheme('system')
 }
@@ -77,9 +82,10 @@ function errorMessage(error) {
   return message.slice(0, 220) || '操作未完成，请重试。'
 }
 
-function resultMessage(result) {
+function resultMessage(result, target) {
   const {text} = describeProbe(result)
-  return result?.status === 'ok' ? `OpenAI 接口可达 · ${text}（HTTP 401）` : `OpenAI 实测 · ${text}`
+  const detail = [result?.statusCode && `HTTP ${result.statusCode}`, describeProbeRoute(result?.route)].filter(Boolean).join(' · ')
+  return `${target.label} 实测 · ${text}${detail ? `（${detail}）` : ''}`
 }
 
 function readRouting(form) {
@@ -173,11 +179,17 @@ async function loadData() {
   state.nodes = list.nodes
   state.subscriptions = subs.subscriptions
   state.routing = configuration.routing
+  state.probeTargets = status.probeTargets?.length ? status.probeTargets : [legacyTarget]
+  if (!state.probeTargets.some(target => target.id === state.probeTarget)) {
+    const existingPreset = state.routing.mode === 'domains' && ['openai', 'github'].find(id => state.routing.groups?.includes(id))
+    state.probeTarget = [existingPreset, 'cloudflare', state.probeTargets[0].id]
+      .find(id => state.probeTargets.some(target => target.id === id))
+  }
   if (state.filter.source && !state.nodes.some(node => (node.sourceName || '手动') === state.filter.source)) state.filter.source = ''
 }
 
 async function initialize() {
-  state.busy = requests.initial
+  state.busy = initialMessage
   state.error = null
   render()
   try {
@@ -192,7 +204,7 @@ async function initialize() {
 
 function syncBusyControls() {
   if (!state.busy) return
-  const actions = panels[state.tab].querySelectorAll('button[data-action]:not([data-action="copy-proxy"]):not([data-action="go-sources"]):not([data-action="reset-filter"]), [data-busy-lock]')
+  const actions = panels[state.tab].querySelectorAll('button[data-action]:not([data-action^="copy-"]):not([data-action="go-sources"]):not([data-action="reset-filter"]), [data-busy-lock]')
   const fields = dialog.open ? dialog.querySelectorAll('input, select, textarea, button') : []
   for (const element of [...actions, ...fields]) {
     if (!element.disabled) {
@@ -315,8 +327,8 @@ function importMessage(result) {
   return `已导入 ${added} 个节点${skipped ? `，跳过 ${skipped} 个` : ''}。`
 }
 
-async function copyAddress() {
-  const address = state.status?.proxyAddress
+async function copyAddress(socks) {
+  const address = socks ? state.status?.socksAddress : state.status?.proxyAddress
   if (!address) return
   try {
     await navigator.clipboard.writeText(address)
@@ -339,7 +351,7 @@ async function copyAddress() {
     }
     if (!copied) { notice('请长按或选中页面上的代理地址手动复制。', true); return }
   }
-  notice('已复制 HTTP 代理地址。')
+  notice(`已复制 ${socks ? 'SOCKS5' : 'HTTP'} 代理地址。`)
 }
 
 async function openLogs() {
@@ -403,8 +415,14 @@ document.addEventListener('change', event => {
   } else if (target.id === 'source-filter') {
     state.filter.source = target.value
     render()
+  } else if (target.id === 'probe-target') {
+    if (!state.probeTargets.some(option => option.id === target.value)) return
+    state.probeTarget = target.value
+    try { localStorage.setItem(probePreference, state.probeTarget) } catch { /* Keep the current selection for this visit. */ }
+    render()
   } else if (target.id === 'routing-mode') {
-    byId('domain-fields').hidden = target.value === 'all'
+    byId('domain-fields').hidden = target.value !== 'domains'
+    byId('routing-mode-hint').textContent = routingDescription(target.value)
   } else if (target.id === 'socks-enabled') {
     const field = byId('socks-field')
     const input = field.querySelector('input')
@@ -429,7 +447,7 @@ document.addEventListener('click', event => {
     byId('only-available')?.focus()
     return
   }
-  if (action === 'copy-proxy') { copyAddress(); return }
+  if (action === 'copy-proxy' || action === 'copy-socks') { copyAddress(action === 'copy-socks'); return }
   if (state.busy) return
   const node = state.nodes.find(item => item.id === id)
   const subscription = state.subscriptions.find(item => item.id === id)
@@ -471,12 +489,12 @@ document.addEventListener('click', event => {
       }, {danger:true, submit:'删除节点'})
       break
     case 'activate':
-      if (node) confirm('切换使用节点', `即将使用「${node.name}」。切换时，本代理上的流式回复可能中断。`, {
+      if (node) confirm('切换使用节点', `即将选用「${node.name}」。切换时，经此入口的连接可能短暂断开。`, {
         task:() => post(nodePath(id) + '/activate'), options:{progress:'正在校验并切换节点…', success:'已切换节点。'},
       }, {submit:'切换使用'})
       break
     case 'rollback':
-      confirm('切回上一节点', `即将切回「${state.status.previousNodeName || '上一节点'}」。本代理上的流式回复可能中断。`, {
+      confirm('切回上一节点', `即将切回「${state.status.previousNodeName || '上一节点'}」。经此入口的连接可能短暂断开。`, {
         task:() => post('nodes/rollback'), options:{progress:'正在切回上一节点…', success:'已切回上一节点。'},
       }, {submit:'切回'})
       break
@@ -485,20 +503,28 @@ document.addEventListener('click', event => {
         task:() => post('xray/restart'), options:{progress:'正在重启内核…', success:'已重启内核。'},
       }, {submit:'重启内核'})
       break
-    case 'probe-active':
-      perform(() => post('proxy/test-active'), {progress:'正在实测当前出口…', success:data => resultMessage(data.result)})
-      break
-    case 'probe-node':
-      if (node) perform(() => post('nodes/probe', {ids:[id]}), {
-        progress:'正在实测节点…', success:data => resultMessage(data.results?.[0]),
+    case 'probe-active': {
+      const target = state.probeTargets.find(item => item.id === state.probeTarget)
+      perform(() => post('proxy/test-active', {target:target.id}), {
+        progress:`正在从当前入口访问 ${target.label}…`, success:data => resultMessage(data.result, target),
       })
       break
-    case 'probe-all':
-      perform(() => post('nodes/probe', {ids:[]}), {
-        progress:requests.probeAll,
-        success:({results}) => `已测 ${results.length} 个节点，${results.filter(result => result.status === 'ok').length} 个 OpenAI 接口可达。`,
+    }
+    case 'probe-node': {
+      const target = state.probeTargets.find(item => item.id === state.probeTarget)
+      if (node) perform(() => post('nodes/probe', {ids:[id], target:target.id}), {
+        progress:`正在测试节点能否访问 ${target.label}…`, success:data => resultMessage(data.results?.[0], target),
       })
       break
+    }
+    case 'probe-all': {
+      const target = state.probeTargets.find(item => item.id === state.probeTarget)
+      perform(() => post('nodes/probe', {ids:[], target:target.id}), {
+        progress:`正在测试全部节点访问 ${target.label}，现有连接继续运行…`,
+        success:({results}) => `已测 ${results.length} 个节点，${results.filter(result => result.status === 'ok').length} 个可访问 ${target.label}。`,
+      })
+      break
+    }
   }
 })
 

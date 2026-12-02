@@ -3,16 +3,22 @@ import { createServer } from 'node:http'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { probeActive, probeNodes } from '../src/xray/prober.mjs'
+import { probeTargets, resolveProbeTarget } from '../src/xray/probe-targets.mjs'
 
 const secret = 'fixture-secret'
 const host = '127.0.0.1'
 
-function acceptTestTls({ socket, servername, rejectUnauthorized }) {
-  assert.equal(servername, 'api.openai.com')
-  assert.equal(rejectUnauthorized, true)
-  setImmediate(() => socket.emit('secureConnect'))
-  return socket
+function testTlsFor(expectedHost) {
+  return ({ socket, servername, rejectUnauthorized, ALPNProtocols }) => {
+    assert.equal(servername, expectedHost)
+    assert.equal(rejectUnauthorized, true)
+    assert.deepEqual(ALPNProtocols, ['http/1.1'])
+    setImmediate(() => socket.emit('secureConnect'))
+    return socket
+  }
 }
+
+const acceptTestTls = testTlsFor('api.openai.com')
 
 async function mockProxy(t, handler) {
   const sockets = new Set()
@@ -79,4 +85,61 @@ test('routes the active test through the public proxy with no credentials and ha
   const [missing] = await probeNodes([{ id: 'test' }], null)
   assert.equal(missing.status, 'error')
   assert.equal(missing.reason, '代理未就绪')
+})
+
+test('GitHub probes recognize 2xx and 3xx, without following redirects or treating 401 as success', async t => {
+  const codes = [200, 302, 401, 403, 451, 502]
+  const nodes = codes.map(code => ({ id: String(code) }))
+  const port = await mockProxy(t, (request, socket) => {
+    assert.equal(request.url, 'github.com:443')
+    const user = Buffer.from(request.headers['proxy-authorization'].slice('Basic '.length), 'base64').toString()
+    const [, code] = /^node_(\d+):fixture-secret$/.exec(user)
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', bytes => {
+      assert.equal(bytes.toString(), 'GET / HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n')
+      socket.end('HTTP/1.1 ' + code + ' Response\r\nLocation: https://other.example\r\n\r\n')
+    })
+  })
+  const results = await probeNodes(nodes, { host, port, secret }, { target: 'github', establishTls: testTlsFor('github.com') })
+  assert.deepEqual(results.map(({ statusCode }) => statusCode), codes)
+  assert.deepEqual(results.map(({ status }) => status), ['ok', 'ok', 'degraded', 'blocked', 'blocked', 'degraded'])
+})
+
+test('active Cloudflare probe uses its fixed path and SNI with no proxy credentials', async t => {
+  const port = await mockProxy(t, (request, socket) => {
+    assert.equal(request.url, 'www.cloudflare.com:443')
+    assert.equal(request.headers['proxy-authorization'], undefined)
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', bytes => {
+      assert.equal(bytes.toString(), 'GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n')
+      socket.write('HTTP/1.1 20')
+      setTimeout(() => socket.end('4 No Content\r\n\r\n'), 10)
+    })
+  })
+  const result = await probeActive(port, { target: 'cloudflare', establishTls: testTlsFor('www.cloudflare.com') })
+  assert.equal(result.statusCode, 204)
+  assert.equal(result.status, 'ok')
+})
+
+test('probe registry is immutable and invalid targets fail before connecting', async t => {
+  assert.deepEqual(Object.keys(probeTargets), ['cloudflare', 'github', 'openai'])
+  assert.equal(resolveProbeTarget(), probeTargets.openai)
+  assert.ok(Object.isFrozen(probeTargets) && Object.values(probeTargets).every(Object.isFrozen))
+  const port = await mockProxy(t, () => assert.fail('invalid target initiated a connection'))
+  for (const target of ['https://127.0.0.1:9000/private', '__proto__', 'constructor', { id: 'openai' }, null]) {
+    const invalid = { code: 'INVALID_INPUT', status: 400, message: '请选择支持的测速目标。' }
+    await assert.rejects(probeActive(port, { target }), invalid)
+    await assert.rejects(probeNodes([{ id: 'test' }], { host, port, secret }, { target }), invalid)
+  }
+})
+
+test('bounds the parsed status line and never returns response content', async t => {
+  const port = await mockProxy(t, (_request, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    socket.once('data', () => socket.end('HTTP/1.1 401 ' + 'long'.repeat(4096) + secret + '\r\n\r\n'))
+  })
+  const result = await probeActive(port, { establishTls: acceptTestTls })
+  assert.equal(result.status, 'error')
+  assert.equal(result.reason, '测速响应格式无法识别')
+  assert.ok(!JSON.stringify(result).includes(secret))
 })
